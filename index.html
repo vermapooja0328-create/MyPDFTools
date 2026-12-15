@@ -1,0 +1,458 @@
+
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#101827">
+    <title>My PDF Tools</title>
+    <link rel="manifest" href="./manifest.webmanifest">
+    <meta name="theme-color" content="#0b1220">
+    <link rel="icon" href="./icon-192.png">
+    <link rel="stylesheet" href="./style.css">
+</head>
+
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <div class="brand-mark">PX</div>
+      <div><p class="eyebrow">MY PDF TOOLS · COMPLETE WORKSPACE</p><h1>My PDF Tools</h1><p class="subtitle">All PDF Tools in One Place</p></div>
+    </header>
+
+        <!-- HOME PAGE -->
+
+        <div id="homePage">
+
+            <div class="section-heading"><div><h2>Choose Your Tool</h2><p>Select a tool to get started.</p></div><span class="step-tag">9 TOOLS</span></div>
+
+            <div class="tools-container">
+
+                <div class="tool-card" onclick="openTool('Image to PDF')">
+                    <h3>Image to PDF</h3>
+                    <p>Convert images into PDF</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('Merge PDF')">
+                    <h3>Merge PDF</h3>
+                    <p>Combine multiple PDF files</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('Split PDF')">
+                    <h3>Split PDF</h3>
+                    <p>Extract selected PDF pages</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('PDF to Image')">
+                    <h3>PDF to Image</h3>
+                    <p>Convert PDF into images</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('Compress PDF')">
+                    <h3>Compress PDF</h3>
+                    <p>Reduce PDF file size</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('PDF to Word')">
+                    <h3>PDF to Word</h3>
+                    <p>Convert PDF into Word document</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('Word to PDF')">
+                    <h3>Word to PDF</h3>
+                    <p>Convert Word document into PDF</p>
+                </div>
+                <div class="tool-card" onclick="openTool('PDF to Excel')">
+                    <h3>PDF to Excel</h3>
+                    <p>Convert PDF data into Excel</p>
+                </div>
+
+                <div class="tool-card" onclick="openTool('Excel to PDF')">
+                    <h3>Excel to PDF</h3>
+                    <p>Convert Excel sheets into PDF</p>
+                </div>
+
+
+            </div>
+        </div>
+
+
+        <!-- IMAGE TO PDF -->
+
+        <section id="imageTool" class="image-tool">
+
+            <h2>Image to PDF</h2>
+            <p>Select multiple images to create PDF</p>
+
+            <input type="file" id="imageInput" accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp" multiple>
+
+            <div id="imagePreview"></div>
+
+            <button id="createPDF">Create PDF</button>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- PDF TO IMAGE -->
+
+        <section id="pdfImageTool" class="image-tool">
+
+            <h2>PDF to Image</h2>
+            <p>Select a PDF file to convert pages into images</p>
+
+            <input type="file" id="pdfInput" accept="application/pdf,.pdf">
+
+            <div id="pdfInfo"></div>
+            <div id="pdfPreview"></div>
+
+            <button id="convertPDF">
+                Convert PDF to Images
+            </button>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- MERGE PDF -->
+
+        <section id="mergeTool" class="image-tool">
+
+            <h2>Merge PDF</h2>
+            <p>Select two or more PDF files to combine</p>
+
+            <input type="file" id="mergeInput"
+                accept="application/pdf,.pdf" multiple>
+
+            <div id="mergeInfo"></div>
+
+            <button id="mergePDF">Merge PDF Files</button>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- SPLIT PDF -->
+
+        <section id="splitTool" class="image-tool">
+
+            <h2>Split PDF</h2>
+
+            <p>Select a PDF file</p>
+
+            <input type="file" id="splitInput"
+                accept="application/pdf,.pdf">
+
+            <div id="splitInfo"></div>
+
+            <label for="pageRange">
+                Enter Page Numbers or Range
+            </label>
+
+            <input type="text" id="pageRange"
+                placeholder="Example: 1-3 or 1,3,5">
+
+            <p class="hint">
+                Example: 1-3 selects pages 1, 2 and 3.
+                1,3,5 selects pages 1, 3 and 5.
+            </p>
+
+            <button id="splitPDF">Split PDF</button>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- COMPRESS PDF -->
+
+        <section id="compressTool" class="image-tool">
+
+            <h2>Compress PDF</h2>
+
+            <p>Select a PDF file to reduce its size</p>
+
+            <input type="file" id="compressInput"
+                accept="application/pdf,.pdf">
+
+            <div id="compressInfo"></div>
+
+            <h3>Select Compression Quality</h3>
+
+            <label>
+                <input type="radio" name="compressionQuality"
+                    value="high" checked>
+                High Quality
+            </label>
+
+            <br>
+
+            <label>
+                <input type="radio" name="compressionQuality"
+                    value="medium">
+                Medium Quality
+            </label>
+
+            <br>
+
+            <label>
+                <input type="radio" name="compressionQuality"
+                    value="low">
+                Low Quality
+            </label>
+
+            <div id="compressionResult"></div>
+
+            <button id="compressPDF">
+                Compress PDF
+            </button>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- PDF TO WORD -->
+
+        <section id="wordTool" class="image-tool">
+
+            <h2>PDF to Word</h2>
+
+            <p>Select a PDF file for Hindi and English OCR</p>
+
+            <input type="file" id="wordInput"
+                accept="application/pdf,.pdf">
+
+            <div id="wordInfo"></div>
+
+            <button id="convertWord">
+                Convert to Word
+            </button>
+
+            <div id="wordResult"></div>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+        <!-- WORD TO PDF -->
+
+        <section id="wordToPdfTool" class="image-tool">
+
+            <h2>Word to PDF</h2>
+
+            <p>Select a Word document (.docx)</p>
+
+            <input type="file" id="wordToPdfInput"
+                accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+
+            <div id="wordToPdfInfo"></div>
+
+            <button id="convertWordToPdf">
+                Convert to PDF
+            </button>
+
+            <div id="wordToPdfResult"></div>
+
+            <div id="wordPreview"
+                style="display:none; background:#ffffff; color:#000000; padding:15px; margin-top:15px; text-align:left;">
+            </div>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+
+
+
+        <!-- PDF TO EXCEL -->
+
+        <section id="excelTool" class="image-tool">
+
+            <h2>PDF to Excel</h2>
+            <p>Convert scanned and text-based PDFs into Excel using the new detection engine.</p>
+
+    <section class="panel upload-panel engine-embed">
+      <div class="section-heading">
+        <div>
+          <h2>1. Select PDF</h2>
+          <p>Choose a PDF containing tables or spreadsheet-like data.</p>
+        </div>
+        <span class="step-tag">INPUT</span>
+      </div>
+      <label class="dropzone" id="engine_dropZone" for="engine_pdfInput">
+        <span class="upload-icon">↑</span>
+        <strong>Choose PDF file</strong>
+        <span>or drag and drop it here</span>
+        <small>PDF only · Processed in this browser</small>
+      </label>
+      <input id="engine_pdfInput" type="file" accept="application/pdf,.pdf" hidden>
+      <div id="engine_fileInfo" class="file-info" aria-live="polite">No PDF selected</div>
+      <div class="settings-grid">
+        <label>OCR language
+          <select id="engine_ocrLanguage">
+            <option value="eng" selected>English (A–Z, a–z, 0–9)</option>
+            <option value="hin+eng">Hindi + English (हिंदी + A–Z, 0–9)</option>
+            <option value="hin">Hindi only (हिंदी)</option>
+          </select>
+        </label>
+        <label>Render quality
+          <select id="engine_renderScale">
+            <option value="2">Standard</option>
+            <option value="3" selected>High</option>
+            <option value="4">Very high (slower)</option>
+          </select>
+        </label>
+      </div>
+      <button id="engine_startBtn" class="primary-btn" disabled>Detect table & create Excel</button>
+    </section>
+
+    <section class="panel engine-panel">
+      <div class="section-heading">
+        <div>
+          <h2>2. Detection engine</h2>
+          <p>Rows, columns, text, numbers and individual cell boundaries.</p>
+        </div>
+        <span class="step-tag">ENGINE</span>
+      </div>
+      <div class="capability-grid">
+        <article><b>∞</b><strong>Dynamic rows</strong><span>No fixed row limit in the detector logic.</span></article>
+        <article><b>∞</b><strong>Dynamic columns</strong><span>Column boundaries are detected from page geometry.</span></article>
+        <article><b>AZ</b><strong>Letter OCR</strong><span>English letters, uppercase and lowercase.</span></article>
+        <article><b>09</b><strong>Number OCR</strong><span>Digits and multi-digit values.</span></article>
+        <article class="wide"><b>▦</b><strong>Cell mapping</strong><span>OCR word positions are assigned to detected table cells.</span></article>
+      </div>
+      <p class="note">Important: “Unlimited” means no hard-coded row/column count. Actual detection quality still depends on PDF clarity, table lines, OCR quality and page layout. The engine preserves uncertain text instead of silently changing it.</p>
+    </section>
+
+    <section class="panel progress-panel">
+      <div class="section-heading">
+        <div><h2>3. Processing</h2><p id="engine_statusText">Waiting for a PDF.</p></div>
+        <span id="engine_statusTag" class="step-tag">READY</span>
+      </div>
+      <div class="progress-track"><div id="engine_progressBar"></div></div>
+      <div class="progress-meta"><span id="engine_progressLabel">0%</span><span id="engine_pageLabel">0 / 0 pages</span></div>
+      <pre id="engine_logBox" class="log-box" aria-live="polite">New PDF-to-Excel engine ready.</pre>
+    </section>
+
+    <section class="panel results-panel">
+      <div class="section-heading">
+        <div><h2>4. Detection summary</h2><p>Summary for the current conversion.</p></div>
+        <span class="step-tag">RESULT</span>
+      </div>
+      <div class="stats-grid">
+        <div><span>Pages</span><strong id="engine_statPages">0</strong></div>
+        <div><span>Rows detected</span><strong id="engine_statRows">0</strong></div>
+        <div><span>Columns detected</span><strong id="engine_statCols">0</strong></div>
+        <div><span>Cells populated</span><strong id="engine_statCells">0</strong></div>
+        <div><span>OCR words</span><strong id="engine_statWords">0</strong></div>
+        <div><span>Review flags</span><strong id="engine_statReview">0</strong></div>
+      </div>
+      <div class="preview-wrap">
+        <div class="preview-heading"><strong>Cell preview</strong><span id="engine_previewLabel">No data yet</span></div>
+        <div class="table-scroll"><table id="engine_previewTable"><tbody><tr><td class="empty-cell">The first detected rows will appear here.</td></tr></tbody></table></div>
+      </div>
+      <button id="engine_downloadBtn" class="secondary-btn" disabled>Download Excel (.xlsx)</button>
+    </section>
+
+            <details class="legacy-fallback"><summary>Legacy PDF to Excel (backup option)</summary>
+            <input type="file" id="excelInput" accept="application/pdf,.pdf">
+
+            <div id="excelInfo"></div>
+
+            <button id="convertExcel">Convert to Excel</button>
+
+            <div id="excelResult"></div>
+            </details>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+        <!-- OTHER TOOLS -->
+
+        <section id="otherTool" class="image-tool">
+
+            <h2 id="otherToolTitle"></h2>
+
+            <p>This tool is coming soon!</p>
+
+            <button class="back-button" onclick="goHome()">
+                ← Back to Home
+            </button>
+
+        </section>
+
+        <section id="excelToPdfTool" class="image-tool" style="display:none">
+          <h2>Excel to PDF</h2><input id="excelToPdfInput" type="file" accept=".xlsx,.xls">
+          <div id="excelToPdfInfo"></div><div id="excelToPdfPreview"></div>
+          <select id="excelPdfOrientation"><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select>
+          <button id="convertExcelToPdf">Convert All Sheets to PDF</button><div id="excelToPdfResult"></div>
+          <button class="back-button" onclick="goHome()">← Back to Home</button>
+        </section>
+
+
+    <!-- PDF.JS -->
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+    <!-- JSPDF -->
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+    <!-- PDF-LIB -->
+
+    <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+
+    <!-- DOCX LIBRARY -->
+
+    <script src="https://unpkg.com/docx@8.5.0/build/index.umd.js"></script>
+
+    <!-- TESSERACT OCR LIBRARY -->
+
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+    <!-- MAMMOTH - WORD TO HTML -->
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.9.0/mammoth.browser.min.js"></script>
+
+    <!-- HTML TO PDF -->
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+
+    <!-- SHEETJS + EXCELJS -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
+    <!-- MAIN JAVASCRIPT -->
+
+    <script src="./script.js"></script>
+    <script src="./excel-engine.js"></script>
+    <script src="./ppt-tools.js"></script>
+    <script src="./extra-tools.js"></script>
+  </main>
+    <script>if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) { window.addEventListener("load", function () { navigator.serviceWorker.register("./sw.js").catch(function () {}); }); }</script>
+</body>
+</html>
