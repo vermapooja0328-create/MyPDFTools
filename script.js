@@ -1034,6 +1034,17 @@ convertWordButton.parentNode.insertBefore(
     convertWordButton
 );
 
+// Friendly tip above the OCR choice
+(function () {
+    const tip = document.createElement("div");
+    tip.style.cssText = "margin:12px 0;padding:14px 16px;border-radius:14px;background:linear-gradient(135deg,rgba(20,184,166,.14),rgba(59,130,246,.10));border:1px solid rgba(20,184,166,.35);line-height:1.5;font-size:14px;";
+    tip.innerHTML = '<div style="font-weight:800;font-size:15px;margin-bottom:6px;">💡 For best results</div>' +
+        '<ul style="margin:0 0 8px 18px;padding:0;"><li>A <b>normal PDF</b> (text can be selected) converts best</li>' +
+        '<li>For a <b>scan or photo</b>, turn on OCR below, keep the page <b>flat and straight</b> with <b>bright, even light</b></li></ul>' +
+        '<div style="opacity:.85;">⚠️ Tilted or blurry scans may give a few wrong characters — please check the Word file once.</div>';
+    convertWordButton.parentNode.insertBefore(tip, wordModeSelect);
+})();
+
 // OCR choice for scanned pages
 const wordOcrLabel = document.createElement("label");
 wordOcrLabel.textContent = "Scanned pages (OCR)";

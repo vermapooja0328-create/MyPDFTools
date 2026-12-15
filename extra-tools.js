@@ -48,6 +48,12 @@
     s.appendChild(el("p", { text: intro }));
     return s;
   }
+  // Friendly "for best results" card, same look in every OCR tool.
+  function tipCard(lines, warn) {
+    const d = el("div", { style: "margin:12px 0;padding:14px 16px;border-radius:14px;background:linear-gradient(135deg,rgba(20,184,166,.14),rgba(59,130,246,.10));border:1px solid rgba(20,184,166,.35);line-height:1.5;font-size:14px;" });
+    d.innerHTML = '<div style="font-weight:800;font-size:15px;margin-bottom:6px;">💡 For best results</div><ul style="margin:0 0 8px 18px;padding:0;">' + lines.map(l => "<li>" + l + "</li>").join("") + '</ul><div style="opacity:.85;">⚠️ ' + warn + "</div>";
+    return d;
+  }
   const backButton = () => el("button", { type: "button", class: "back-button", text: "← Back to Home", onclick: "goHome()" });
   const field = (labelText, control) => el("div", {}, [el("label", { style: "display:block;margin:10px 0 2px;" + MUTED, text: labelText }), control]);
   const select = (id, options, value) => { const s = el("select", { id }); options.forEach(([v, t]) => s.appendChild(el("option", { value: v, text: t }))); if (value) s.value = value; return s; };
@@ -304,6 +310,7 @@
   // =====================================================================
   function buildToText() {
     const s = section("pdfToTextTool", "PDF to Text", "Get the text of a PDF as a .txt file. Turn on OCR for scanned PDFs.");
+    s.appendChild(tipCard(["A <b>normal PDF</b> (text can be selected) gives perfect text", "For a <b>scan or photo</b>: keep the page <b>flat and straight</b>, with <b>bright, even light</b> and no shadows", "Pick <b>Hindi + English</b> if the page has Hindi"], "Blurry or tilted pages may give a few wrong characters — please read the text once."));
     const input = el("input", { type: "file", id: "pdfToTextInput", accept: "application/pdf,.pdf" });
     const info = el("div", { id: "pdfToTextInfo", style: INFO });
     const ocr = select("pdfToTextOcr", [["auto", "Automatic (OCR only for pages without text)"], ["off", "Never use OCR (fast)"], ["all", "Always use OCR (scans, Hindi problems)"]], "auto");
@@ -597,6 +604,7 @@
 
   function buildSearchable() {
     const s = section("searchableTool", "Scan to Searchable PDF", "Reads the text of a scanned PDF with OCR and makes a PDF in which text can be selected, searched and copied.");
+    s.appendChild(tipCard(["Use a <b>clear, straight scan</b>: page <b>flat</b>, camera <b>straight above</b> it", "Use <b>bright, even light</b> with <b>no shadows</b>", "Choose the right <b>language</b> (Hindi + English for Hindi pages)"], "Blurry or tilted pages may miss some words, so a search might not find every match."));
     const input = el("input", { type: "file", id: "searchableInput", accept: "application/pdf,.pdf" });
     const info = el("div", { id: "searchableInfo", style: INFO });
     const lang = select("searchableLang", [["eng", "English"], ["hin+eng", "Hindi + English"], ["hin", "Hindi"]], "eng");

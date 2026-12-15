@@ -15,6 +15,25 @@
     log: $("engine_logBox"), preview: $("engine_previewTable"), previewLabel: $("engine_previewLabel")
   };
 
+
+  // Friendly "how to get the best result" card above the upload box.
+  if (els.drop && !document.getElementById("engine_tipsCard")) {
+    const tips = document.createElement("div");
+    tips.id = "engine_tipsCard";
+    tips.style.cssText = "margin:0 0 14px;padding:14px 16px;border-radius:14px;background:linear-gradient(135deg,rgba(20,184,166,.14),rgba(59,130,246,.10));border:1px solid rgba(20,184,166,.35);line-height:1.5;font-size:14px;";
+    tips.innerHTML =
+      '<div style="font-weight:800;font-size:15px;margin-bottom:6px;">💡 For best results</div>' +
+      '<div style="margin-bottom:8px;">✅ <b>Use the original PDF</b> (one where you can select the text) — you get a 100% accurate Excel file.</div>' +
+      '<div style="margin-bottom:4px;">📷 <b>If it is a photo or a scan:</b></div>' +
+      '<ul style="margin:0 0 8px 18px;padding:0;">' +
+        '<li>Keep the page <b>flat</b> and hold the camera <b>straight above</b> it</li>' +
+        '<li>Use <b>bright, even light</b> with <b>no shadows</b></li>' +
+        '<li>Fit the <b>whole table</b> in the frame, with the lines looking <b>straight</b></li>' +
+      '</ul>' +
+      '<div style="opacity:.85;">⚠️ Tilted or curved photos may give a few wrong characters — please check the Excel file once.</div>';
+    els.drop.parentNode.insertBefore(tips, els.drop);
+  }
+
   // Engine-level cancellation, separate from the legacy app task controls.
   const cancelButton = document.createElement("button");
   cancelButton.type = "button";
@@ -1114,6 +1133,235 @@
     });
   }
 
+
+  // ---- Photographed / curled table pages -------------------------------
+  // A phone photo of a page is rarely flat: the text slope changes from top to
+  // bottom. One global deskew cannot fix that, and column gutters then smear.
+  // Steps: clean OCR words -> trace tilted text lines -> slope(y) curve ->
+  // dewarp the page -> OCR again -> find columns by voting across rows.
+  function splitNoiseWords(words) {
+    const out=[];
+    for(const w of words) {
+      const parts=w.text.split(/([|\[\]_\\\/]+)/);
+      if(parts.length<=1) { out.push(w); continue; }
+      const total=w.text.length || 1; let pos=0;
+      for(const seg of parts) {
+        const L=seg.length;
+        if(seg.trim() && !/^[|\[\]_\\\/]+$/.test(seg)) {
+          const a=w.x+(w.x2-w.x)*pos/total, b=w.x+(w.x2-w.x)*(pos+L)/total;
+          out.push({...w,text:seg,x:a,x2:b,cx:(a+b)/2,w:b-a});
+        }
+        pos+=L;
+      }
+    }
+    return out;
+  }
+
+  function traceTiltedLines(words) {
+    const hs=words.map(w=>w.h).sort((a,b)=>a-b);
+    const mh=hs[Math.floor(hs.length/2)] || 20;
+    const ws=words.filter(w=>w.h<=mh*2.2).slice().sort((a,b)=>a.cx-b.cx);
+    const tol=Math.max(10,mh*0.9);
+    const lines=[];
+    for(const w of ws) {
+      let best=null, bd=1e9;
+      for(const L of lines) { const d=Math.abs(w.cy-(L.a+L.b*w.cx)); if(d<bd){bd=d;best=L;} }
+      if(best && bd<=tol) {
+        best.w.push(w);
+        const n=best.w.length;
+        let mx=0,my=0,minx=1e9,maxx=-1e9;
+        for(const q of best.w){mx+=q.cx;my+=q.cy;if(q.cx<minx)minx=q.cx;if(q.cx>maxx)maxx=q.cx;}
+        mx/=n; my/=n;
+        if(n>=3 && maxx-minx>200) {
+          let sxx=0,sxy=0;
+          for(const q of best.w){sxx+=(q.cx-mx)*(q.cx-mx);sxy+=(q.cx-mx)*(q.cy-my);}
+          if(sxx>0){best.b=sxy/sxx;}
+        }
+        best.a=my-best.b*mx;
+      } else {
+        let prior=0, pd=mh*3;
+        for(const L of lines){ const d=Math.abs(w.cy-(L.a+L.b*w.cx)); if(d<pd){pd=d;prior=L.b;} }
+        lines.push({w:[w],a:w.cy-prior*w.cx,b:prior});
+      }
+    }
+    return {lines,mh};
+  }
+
+  // Returns {ys[],slopes[]} (slope = dy/dx at the page centre) or null.
+  function buildSlopeCurve(lines, W) {
+    const pts=[];
+    for(const L of lines) {
+      if(L.w.length<7) continue;
+      let mn=1e9,mx=-1e9; for(const q of L.w){if(q.cx<mn)mn=q.cx;if(q.cx>mx)mx=q.cx;}
+      if(mx-mn<W*0.45) continue;
+      pts.push([L.a+L.b*W/2, L.b]);
+    }
+    if(pts.length<6) return null;
+    pts.sort((p,q)=>p[0]-q[0]);
+    const ys=pts.map(p=>p[0]);
+    const sm=pts.map((p,i)=>{
+      const seg=pts.slice(Math.max(0,i-3),i+4).map(q=>q[1]).sort((a,b)=>a-b);
+      return seg[Math.floor(seg.length/2)];
+    });
+    return {ys,slopes:sm};
+  }
+  function slopeAt(curve,y) {
+    const {ys,slopes}=curve;
+    if(y<=ys[0]) return slopes[0];
+    if(y>=ys[ys.length-1]) return slopes[slopes.length-1];
+    let lo=0,hi=ys.length-1;
+    while(hi-lo>1){const m=(lo+hi)>>1; if(ys[m]<=y) lo=m; else hi=m;}
+    const t=(y-ys[lo])/(ys[hi]-ys[lo]||1);
+    return slopes[lo]+(slopes[hi]-slopes[lo])*t;
+  }
+
+  // Inverse-map every output row: src_y = y + slope(y) * (x - W/2).
+  function dewarpCanvas(canvas, ctx, curve) {
+    const W=canvas.width, H=canvas.height;
+    const src=ctx.getImageData(0,0,W,H).data;
+    const out=ctx.createImageData(W,H); const d=out.data;
+    for(let y=0;y<H;y++) {
+      const sl=slopeAt(curve,y);
+      for(let x=0;x<W;x++) {
+        const sy=y+sl*(x-W/2);
+        const o=(y*W+x)*4;
+        if(sy<0||sy>=H-1){d[o]=d[o+1]=d[o+2]=255;d[o+3]=255;continue;}
+        const y0=Math.floor(sy), f=sy-y0, i0=(y0*W+x)*4, i1=i0+W*4;
+        d[o]  =src[i0]  *(1-f)+src[i1]  *f;
+        d[o+1]=src[i0+1]*(1-f)+src[i1+1]*f;
+        d[o+2]=src[i0+2]*(1-f)+src[i1+2]*f;
+        d[o+3]=255;
+      }
+    }
+    ctx.putImageData(out,0,0);
+  }
+
+  // Column gutters = x ranges that are empty in most text rows.
+  function inferBoundariesByRowVote(words, W) {
+    let ws=splitNoiseWords(words).filter(w=>w.confidence===undefined||w.confidence>=45)
+      .filter(w=>/[A-Za-z0-9%]/.test(w.text));
+    if(ws.length<30) return null;
+    const hs=ws.map(w=>w.h).sort((a,b)=>a-b); const mh=hs[Math.floor(hs.length/2)]||20;
+    ws=ws.filter(w=>w.h<=mh*2).sort((a,b)=>a.cy-b.cy);
+    const rows=[];
+    for(const w of ws) {
+      const r=rows[rows.length-1];
+      if(r && Math.abs(w.cy-r.cy)<mh*0.6) { r.w.push(w); r.cy=r.w.reduce((s,q)=>s+q.cy,0)/r.w.length; }
+      else rows.push({w:[w],cy:w.cy});
+    }
+    const good=rows.filter(r=>r.w.length>=4);
+    if(good.length<8) return null;
+    const cnt=new Float32Array(Math.ceil(W)+2);
+    for(const r of good) {
+      const occ=new Uint8Array(cnt.length);
+      for(const q of r.w) for(let x=Math.max(0,Math.floor(q.x)); x<=Math.min(cnt.length-1,Math.ceil(q.x2)); x++) occ[x]=1;
+      for(let x=0;x<cnt.length;x++) if(!occ[x]) cnt[x]++;
+    }
+    const T=0.75, minW=Math.max(6,Math.round(mh*0.3));
+    const gutters=[]; let i=0;
+    while(i<cnt.length) {
+      if(cnt[i]/good.length>=T) {
+        let j=i; while(j<cnt.length && cnt[j]/good.length>=T) j++;
+        // Wide gutter (short values + long ones): put the cut nearer the next column so long text is not split.
+        if(j-i>=minW && i>W*0.01 && j<W*0.99) {
+          // cut through the emptiest stretch of the gutter (where even the longest values stop)
+          let bi=i,bl=0,k=i;
+          while(k<j) {
+            if(cnt[k]/good.length>=0.97) { let m=k; while(m<j && cnt[m]/good.length>=0.97) m++; if(m-k>bl){bl=m-k;bi=k;} k=m; } else k++;
+          }
+          gutters.push(bl>=3 ? bi+bl/2 : (i+j)/2);
+        }
+        i=j;
+      } else i++;
+    }
+    if(gutters.length<2) return null;
+    return [0,...gutters,W];
+  }
+
+
+
+  // Reading one column at a time is simpler for OCR than a whole page: far fewer
+  // merged/cut words. Used on straightened photo tables (columns already known).
+  async function rereadColumnStrips(canvas, worker, xBounds, words, scale) {
+    try {
+      await worker.setParameters({preserve_interword_spaces:'1',tessedit_pageseg_mode:'6',tessedit_char_whitelist:''});
+      const out=[]; const UP=2, pad=30;
+      const nc=xBounds.length-1;
+      for(let c=0;c<nc;c++) {
+        checkCancelled();
+        const sx=Math.max(0,Math.floor(xBounds[c])+3), sw=Math.min(canvas.width,Math.ceil(xBounds[c+1])-3)-sx;
+        const colWords=words.filter(w=>w.cx>=xBounds[c] && w.cx<xBounds[c+1]);
+        // Only long text columns benefit; narrow edge columns lose their first letters at the strip border.
+        if(sw<10 || sw<canvas.width*0.15) { out.push(...colWords); continue; }
+        const crop=document.createElement("canvas");
+        crop.width=sw*UP+pad*2; crop.height=canvas.height*UP+pad*2;
+        const cx=crop.getContext("2d"); cx.fillStyle="#fff"; cx.fillRect(0,0,crop.width,crop.height);
+        cx.imageSmoothingQuality="high";
+        cx.drawImage(canvas,sx,0,sw,canvas.height,pad,pad,sw*UP,canvas.height*UP);
+        const res=await worker.recognize(crop);
+        crop.width=1; crop.height=1;
+        const fresh=wordsFromTesseract(res,scale).map(w=>{
+          const x=(w.x-pad)/UP+sx, x2=(w.x2-pad)/UP+sx, y=(w.y-pad)/UP, y2=(w.y2-pad)/UP;
+          return {...w,x,x2,y,y2,cx:(x+x2)/2,cy:(y+y2)/2,w:x2-x,h:y2-y};
+        });
+        const cleaned=splitNoiseWords(fresh).map(w=>({...w,text:w.text.replace(/^[“”"'`‘’!]+/,"")})).filter(w=>w.text);
+        // keep the old words if the strip read clearly fewer words than the page read
+        if(cleaned.length>=Math.max(3,colWords.length*0.6)) out.push(...cleaned); else out.push(...colWords);
+      }
+      return out;
+    } catch(e) { return words; }
+  }
+
+  // On straightened photo tables the 2-line header ("Total / BC") is often misread.
+  // Re-read each header cell on its own, enlarged, as multi-line text.
+  async function rereadHeaderBand(canvas, worker, xBounds, yBounds, matrix) {
+    try {
+      const rows=matrix.values, nc=matrix.columnCount;
+      let r0=-1;
+      for(let r=0;r<rows.length;r++) {
+        if(/^\W*\d{2,5}\W*$/.test(String(rows[r][0]).trim()) && rows[r].filter(v=>/^\d[\d.,]*%?$/.test(String(v).trim())).length>=1) { r0=r; break; }
+      }
+      if(r0<1) return 0;
+      const gaps=[]; for(let r=r0;r<Math.min(rows.length,r0+12);r++) gaps.push(yBounds[r+1]-yBounds[r]);
+      const pitch=median(gaps)||30;
+      const yTop=Math.max(0,yBounds[r0]-pitch*2.4), yBot=yBounds[r0]-2;
+      // rows lying inside the header band
+      const inBand=[]; for(let r=0;r<r0;r++) { const mid=(yBounds[r]+yBounds[r+1])/2; if(mid>=yTop && mid<=yBot) inBand.push(r); }
+      if(!inBand.length) return 0;
+      let changed=0;
+      await worker.setParameters({preserve_interword_spaces:'1',tessedit_pageseg_mode:'6',tessedit_char_whitelist:''});
+      const fresh=new Array(nc).fill("");
+      for(let c=0;c<nc;c++) {
+        checkCancelled();
+        const sx=Math.max(0,Math.floor(xBounds[c])+3), sw=Math.min(canvas.width,Math.ceil(xBounds[c+1])-3)-sx;
+        const sy=Math.floor(yTop), sh=Math.ceil(yBot-yTop);
+        if(sw<10||sh<10) continue;
+        const crop=document.createElement("canvas"), UP=3, pad=24;
+        crop.width=sw*UP+pad*2; crop.height=sh*UP+pad*2;
+        const cx=crop.getContext("2d"); cx.fillStyle="#fff"; cx.fillRect(0,0,crop.width,crop.height);
+        cx.drawImage(canvas,sx,sy,sw,sh,pad,pad,sw*UP,sh*UP);
+        const out=await worker.recognize(crop);
+        crop.width=1; crop.height=1;
+        const t=(out.data.words||[]).filter(w=>(w.confidence??0)>=40).map(w=>normDigits((w.text||"").trim()).replace(/[|\[\]_:]+/g,"").replace(/^[“”"'`‘’!]+/,""))
+          .filter(t=>/[A-Za-z%]/.test(t) && t.length>=2).join(" ").replace(/\s+/g," ").trim();
+        if(/[A-Za-z%]{2,}/.test(t)) fresh[c]=t;
+      }
+      if(fresh.filter(Boolean).length<nc*0.6) return 0;
+      const target=inBand[0];
+      for(let c=0;c<nc;c++) {
+        const old=inBand.map(r=>String(rows[r][c]||"").replace(/[|_]+/g," ").replace(/\s+/g," ").trim()).filter(Boolean).join(" ");
+        const score=t=>{ t=String(t||""); return (t.match(/[A-Za-z]/g)||[]).length - 3*(t.match(/\d/g)||[]).length - 2*(t.replace(/[A-Za-z\d\s%]/g,"").length); };
+        const val=(fresh[c] && score(fresh[c])>=score(old)) ? fresh[c] : (old||fresh[c]);
+        if(rows[target][c]!==val) changed++;
+        rows[target][c]=val;
+      }
+      // The header is now one row: drop the leftover header lines (and their row bands).
+      const drop=inBand.filter(r=>r!==target).sort((a,b)=>b-a);
+      for(const r of drop) { rows.splice(r,1); yBounds.splice(r,1); matrix.rowCount--; }
+      return changed;
+    } catch(e) { return 0; }
+  }
+
   async function processPage(pdf, pageNo, getWorker, scale, sharedColumnTemplate = null) {
     let worker = null;
     checkCancelled();
@@ -1141,6 +1389,7 @@
     const hasNativeText = nativeWords.length>=8;
     let ocrCanvas = canvas;
     let ocrWords=[];
+    let dewarped=false;
     if(!hasNativeText) {
       worker=await getWorker();
       const prep=prepareScanCanvas(canvas,ctx);
@@ -1149,9 +1398,30 @@
       const ocr=await worker.recognize(ocrCanvas);
       checkCancelled();
       ocrWords=wordsFromTesseract(ocr,scale);
+      // Curled / tilted photo: straighten row by row, then read again.
+      try {
+        const tl=traceTiltedLines(splitNoiseWords(ocrWords));
+        const curve=buildSlopeCurve(tl.lines,canvas.width);
+        if(curve) {
+          const pitch=Math.max(10,tl.mh*1.6);
+          const maxS=Math.max(...curve.slopes.map(Math.abs));
+          if(maxS*canvas.width/pitch>=0.35) {
+            dewarpCanvas(canvas,ctx,curve);
+            ocrCanvas.width=1; ocrCanvas.height=1;
+            ocrCanvas=createLineFreeCanvas(canvas);
+            const ocr2=await worker.recognize(ocrCanvas);
+            checkCancelled();
+            const rescaled=wordsFromTesseract(ocr2,scale);
+            ocrWords=splitNoiseWords(rescaled)
+              .map(w=>({...w,text:w.text.replace(/^[“”"'`‘’!]+/,"")})).filter(w=>w.text);
+            dewarped=true;
+            log(`Page ${pageNo}: photo was tilted/curved and was straightened (${(Math.atan(maxS)*180/Math.PI).toFixed(1)}°). Please double-check this page in Excel.`);
+          }
+        }
+      } catch(e) { /* keep the first OCR result */ }
     }
     // Prefer native text if it is substantial, otherwise use OCR words.
-    const words=hasNativeText ? nativeWords : ocrWords;
+    let words=hasNativeText ? nativeWords : ocrWords;
     const grid=detectRasterGrid(ctx,canvas.width,canvas.height);
 
     // First choice: use header text positions to infer the actual number of
@@ -1183,9 +1453,16 @@
       xBounds = sharedColumnTemplate.bounds.map(value => value * ratio);
       columnSource = "shared header template";
     } else {
-      const xFallback = header ? header.bounds : inferBoundariesFromWords(words,canvas.width);
-      xBounds = boundariesFromGrid(grid.xLines,xFallback,canvas.width);
-      columnSource = header ? "header anchors" : (grid.xLines.length>=3 ? "vertical rules" : "text-position fallback");
+      const voted = (!header && dewarped) ? inferBoundariesByRowVote(words,canvas.width) : null;
+      if(voted) {
+        xBounds = voted;
+        columnSource = "row-vote after straightening";
+        words = await rereadColumnStrips(ocrCanvas, worker, xBounds, words, scale);
+      } else {
+        const xFallback = header ? header.bounds : inferBoundariesFromWords(words,canvas.width);
+        xBounds = boundariesFromGrid(grid.xLines,xFallback,canvas.width);
+        columnSource = header ? "header anchors" : (grid.xLines.length>=3 ? "vertical rules" : "text-position fallback");
+      }
     }
 
     // Use a repeated header anchor and OCR text lines for row bands. The raster
@@ -1208,6 +1485,7 @@
     } : sharedColumnTemplate;
     const matrix = createCellMatrix(tableWords,xBounds,yBounds);
     // Recover blank cells with an independent page-level OCR pass; never overwrite primary OCR.
+    if(dewarped) await rereadHeaderBand(ocrCanvas, worker, xBounds, yBounds, matrix);
     const cellRecovery = await recoverBlankCellsSecondPass(ocrCanvas, worker, xBounds, yBounds, matrix, pageNo);
     checkCancelled();
     if (cellRecovery.words.length) tableWords.push(...cellRecovery.words);
