@@ -1,5 +1,5 @@
 /* ppt-tools.js — three PowerPoint tools, independent of script.js / excel-engine.js:
-   1) PDF to PowerPoint   2) Data to PowerPoint   3) PowerPoint to PDF
+   1) PDF to PowerPoint   2) PowerPoint to PDF
    Cards and sections are created here, so index.html only needs the <script> tags. */
 (function () {
   "use strict";
@@ -1411,7 +1411,6 @@ body>*:not(#pptToPdfPrintHost){display:none!important}
 
   function init() {
     register("PDF to PowerPoint", "Convert PDF pages into slides", buildPdfToPpt);
-    register("Data to PowerPoint", "Excel, Word or PDF into slides and charts", buildDataToPpt);
     register("PowerPoint to PDF", "Convert PowerPoint slides into PDF", buildPptToPdf);
     if (window.PPT_EXTRA_TOOLS) window.PPT_EXTRA_TOOLS(register, { $, el, section, backButton, field, select, makeRunner, downloadBlob, pptxToBlob, fmtSize, baseName, tick, needLibs });
     const tag = document.querySelector("#homePage .step-tag");
