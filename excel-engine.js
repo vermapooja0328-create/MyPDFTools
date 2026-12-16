@@ -6,7 +6,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const state = { cancelReject: null, file: null, workbook: null, rows: [], pages: 0, busy: false, cancelRequested: false, activeWorker: null, pdfLoadingTask: null };
+  const state = { cancelReject: null, file: null, workbook: null, rows: [], pages: 0, busy: false, cancelRequested: false, activeWorker: null, pdfLoadingTask: null, usedOcr: false, suspect: 0, cellsTotal: 0, warnAck: false };
   const els = {
     input: $("engine_pdfInput"), drop: $("engine_dropZone"), fileInfo: $("engine_fileInfo"),
     start: $("engine_startBtn"), download: $("engine_downloadBtn"), lang: $("engine_ocrLanguage"),
@@ -910,18 +910,18 @@
     const numericColsEarly = new Set();
     for (let c = 0; c < matrix.columnCount; c++) {
       const vals = matrix.values.slice(1).map(r => String(r?.[c] || '').trim()).filter(Boolean);
-      if (vals.length >= 3 && vals.filter(v => /^[\d.,]+$/.test(v)).length / vals.length >= 0.7) numericColsEarly.add(c);
+      if (vals.length >= 3 && vals.filter(v => /^[\d.,]+%?$/.test(v)).length / vals.length >= 0.7) numericColsEarly.add(c);
     }
     const missing = [];
     for (let r = 0; r < matrix.rowCount; r++) {
       for (let c = 0; c < matrix.columnCount; c++) {
         const cur = String(matrix.values[r]?.[c] || '').trim();
         // blank cell, or letters inside a numeric column (OCR read a digit as "Rl", "O" ...)
-        if (!cur || (r > 0 && numericColsEarly.has(c) && !/^[\d.,]+$/.test(cur))) missing.push({ r, c });
+        if (!cur || (r > 0 && numericColsEarly.has(c) && !/^[\d.,]+%?$/.test(cur))) missing.push({ r, c });
       }
     }
     if (!missing.length) return { count: 0, words: [], audit: [], rejected: 0 };
-    if (missing.length > 60) missing.length = 60; // keep scanned pages fast on phones
+    if (missing.length > 120) missing.length = 120; // keep scanned pages fast on phones
     const recoveredWords = [], audit = [];
     let rejected = 0;
     const oldParams = { preserve_interword_spaces: '1', tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' };
@@ -929,7 +929,7 @@
     const numericCols = new Set();
     for (let c = 0; c < matrix.columnCount; c++) {
       const vals = matrix.values.slice(1).map(r => String(r?.[c] || '').trim()).filter(Boolean);
-      if (vals.length >= 3 && vals.filter(v => /^[\d.,]+$/.test(v)).length / vals.length >= 0.7) numericCols.add(c);
+      if (vals.length >= 3 && vals.filter(v => /^[\d.,]+%?$/.test(v)).length / vals.length >= 0.7) numericCols.add(c);
     }
     try {
       for (const cell of missing) {
@@ -958,7 +958,7 @@
         const isSerialColumn = numericCols.has(c); // numeric column (serial, quantity, amount...)
         const readCell = async (mode) => {
           await worker.setParameters(isSerialColumn
-            ? { preserve_interword_spaces: '0', tessedit_pageseg_mode: mode, tessedit_char_whitelist: '0123456789.,' }
+            ? { preserve_interword_spaces: '0', tessedit_pageseg_mode: mode, tessedit_char_whitelist: '0123456789.,%' }
             : { preserve_interword_spaces: '1', tessedit_pageseg_mode: '6', tessedit_char_whitelist: '' });
           checkCancelled();
           const out = await worker.recognize(crop); checkCancelled();
@@ -1280,6 +1280,30 @@
 
 
 
+
+  // Reads one narrow column with digits/percent only. Returns words, or null if it is not a numbers column.
+  async function readNumberStrip(canvas, worker, sx, sw, scale) {
+    try {
+      await worker.setParameters({preserve_interword_spaces:'0',tessedit_pageseg_mode:'6',tessedit_char_whitelist:'0123456789%.,'});
+      const UP=2, pad=30;
+      const crop=document.createElement("canvas");
+      crop.width=sw*UP+pad*2; crop.height=canvas.height*UP+pad*2;
+      const cx=crop.getContext("2d"); cx.fillStyle="#fff"; cx.fillRect(0,0,crop.width,crop.height);
+      cx.imageSmoothingQuality="high";
+      cx.drawImage(canvas,sx,0,sw,canvas.height,pad,pad,sw*UP,canvas.height*UP);
+      const res=await worker.recognize(crop);
+      crop.width=1; crop.height=1;
+      await worker.setParameters({preserve_interword_spaces:'1',tessedit_pageseg_mode:'6',tessedit_char_whitelist:''});
+      const ws=wordsFromTesseract(res,scale).map(w=>{
+        const x=(w.x-pad)/UP+sx, x2=(w.x2-pad)/UP+sx, y=(w.y-pad)/UP, y2=(w.y2-pad)/UP;
+        return {...w,x,x2,y,y2,cx:(x+x2)/2,cy:(y+y2)/2,w:x2-x,h:y2-y};
+      }).filter(w=>/^[\d.,]*\d%?$/.test(w.text));
+      const confs=ws.map(w=>w.confidence).filter(v=>v!==undefined);
+      const mean=confs.length?confs.reduce((a,b)=>a+b,0)/confs.length:0;
+      return (ws.length>=15 && mean>=40) ? ws : null;
+    } catch(e) { return null; }
+  }
+
   // Reading one column at a time is simpler for OCR than a whole page: far fewer
   // merged/cut words. Used on straightened photo tables (columns already known).
   async function rereadColumnStrips(canvas, worker, xBounds, words, scale) {
@@ -1291,8 +1315,14 @@
         checkCancelled();
         const sx=Math.max(0,Math.floor(xBounds[c])+3), sw=Math.min(canvas.width,Math.ceil(xBounds[c+1])-3)-sx;
         const colWords=words.filter(w=>w.cx>=xBounds[c] && w.cx<xBounds[c+1]);
-        // Only long text columns benefit; narrow edge columns lose their first letters at the strip border.
-        if(sw<10 || sw<canvas.width*0.15) { out.push(...colWords); continue; }
+        if(sw<10) { out.push(...colWords); continue; }
+        if(sw<canvas.width*0.15) {
+          // Narrow column: it may be a numbers column. Read it with digits only and
+          // keep that reading only when the engine is confident (text columns score 0).
+          const numWords = await readNumberStrip(canvas, worker, sx, sw, scale);
+          out.push(...(numWords || colWords));
+          continue;
+        }
         const crop=document.createElement("canvas");
         crop.width=sw*UP+pad*2; crop.height=canvas.height*UP+pad*2;
         const cx=crop.getContext("2d"); cx.fillStyle="#fff"; cx.fillRect(0,0,crop.width,crop.height);
@@ -1391,6 +1421,7 @@
     let ocrWords=[];
     let dewarped=false;
     if(!hasNativeText) {
+      state.usedOcr = true;
       worker=await getWorker();
       const prep=prepareScanCanvas(canvas,ctx);
       if(prep.flattened||Math.abs(prep.deskew)>=0.25) log(`Page ${pageNo}: scan improved (shadow removal=${prep.flattened}, straightened by ${(-prep.deskew).toFixed(1)}°).`);
@@ -1653,6 +1684,8 @@
         prev = cur.n;
       }
     }
+    state.suspect = blankFlags.reduce((a, f) => a + f.missing.length, 0) + textInNumberFlags.length;
+    state.cellsTotal = Math.max(1, (data.length - 1) * maxCols);
     if (blankFlags.length || seqFlags.length || textInNumberFlags.length) {
       data[0] = [...data[0], "Check"];
       for (let r = 1; r < data.length; r++) {
@@ -1762,6 +1795,7 @@
     cancelSignal.catch(() => {});
     els.start.disabled=true; cancelButton.style.display="inline-block"; cancelButton.disabled=false; cancelButton.textContent="Cancel Processing";
     els.download.disabled=true;
+    state.usedOcr=false; state.warnAck=false; hideQualityWarning();
     resetResults();
     try {
       status("Opening PDF…"); log("Loading PDF document.");
@@ -1947,6 +1981,8 @@
       renderPreview(allRows);
       setStats({pages:pdf.numPages,rows:allRows.length,cols:maxCols,cells:populated,words:totalWords,review:review.length});
       els.download.disabled=false;
+      if(qualityLooksBad()){ els.download.disabled=true; showQualityWarning(); }
+      log(`Quality check: doubtful cells=${state.suspect} of ${state.cellsTotal}; OCR used=${state.usedOcr}.`);
       status("Conversion finished. Review the detected cells before relying on the workbook.","COMPLETE");
       progress(100,pdf.numPages,pdf.numPages);
       log(`Completed. Rows=${allRows.length}; columns(max)=${maxCols}; populated cells=${populated}; merged regions=${mergedCellRows.length}; Excel merge ranges applied=${excelMergeRanges.length}; review flags=${review.length}.`);
@@ -2032,8 +2068,27 @@
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 
+  // Quality warning: shown when a photo/scan gave many doubtful cells.
+  function hideQualityWarning(){ const b=document.getElementById("engine_warnBox"); if(b) b.remove(); }
+  function qualityLooksBad(){
+    return state.usedOcr && state.suspect >= 5 && (state.suspect / state.cellsTotal) >= 0.01;
+  }
+  function showQualityWarning(){
+    hideQualityWarning();
+    const box=document.createElement("div");
+    box.id="engine_warnBox";
+    box.style.cssText="margin:12px 0;padding:14px 16px;border-radius:12px;border:1px solid #ef4444;background:rgba(239,68,68,.12);color:#fecaca;font-size:14px;line-height:1.5";
+    box.innerHTML='<b style="color:#fca5a5">⚠ This file is not clear enough</b><br>The Excel would contain wrong or missing values, so the download is blocked. <b>Please use the original data (a PDF with selectable text) for a correct result.</b><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"></div>';
+    const row=box.lastChild;
+    const mk=(t,fn,primary)=>{const x=document.createElement("button");x.type="button";x.textContent=t;x.style.cssText="padding:8px 14px;border-radius:8px;border:1px solid #ef4444;cursor:pointer;font-size:14px;"+(primary?"background:#ef4444;color:#fff":"background:transparent;color:#fecaca");x.addEventListener("click",fn);row.appendChild(x);};
+    mk("Cancel",()=>{hideQualityWarning();},true);
+    els.download.parentNode.insertBefore(box,els.download);
+    box.scrollIntoView({block:"nearest"});
+  }
+
   els.download.addEventListener("click",async()=>{
     if(!state.workbook) return;
+    if(qualityLooksBad()){ showQualityWarning(); return; }
     const base=(state.file?.name||"PDF").replace(/\.pdf$/i,"");
     const fileName=`${base}_NewEngine.xlsx`;
     try {
