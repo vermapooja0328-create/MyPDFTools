@@ -356,6 +356,738 @@ function renderSelectedImages() {
     });
 }
 
+// ==================================================
+// DOCUMENT CROP FOR CAMERA PHOTOS
+// Finds the page in a camera photo, lets the user adjust the 4 corners,
+// then cuts out only the page and straightens it. Runs fully on the device.
+// ==================================================
+(function setupDocumentCrop() {
+    "use strict";
+
+    var DETECT_SIZE = 420;      // photo is shrunk to this size for finding the page
+    var MAX_SOURCE = 3000;      // longest side kept from the camera photo
+    var MAX_OUTPUT = 2600;      // longest side of the cropped page
+
+    // ---------- small image helpers ----------
+
+    function boxBlur(src, w, h, r) {
+        var tmp = new Float32Array(w * h);
+        var out = new Float32Array(w * h);
+        var x, y, k, sum, cnt;
+        for (y = 0; y < h; y++) {
+            sum = 0; cnt = 0;
+            for (k = 0; k <= r && k < w; k++) { sum += src[y * w + k]; cnt++; }
+            for (x = 0; x < w; x++) {
+                tmp[y * w + x] = sum / cnt;
+                var addX = x + r + 1, subX = x - r;
+                if (addX < w) { sum += src[y * w + addX]; cnt++; }
+                if (subX >= 0) { sum -= src[y * w + subX]; cnt--; }
+            }
+        }
+        for (x = 0; x < w; x++) {
+            sum = 0; cnt = 0;
+            for (k = 0; k <= r && k < h; k++) { sum += tmp[k * w + x]; cnt++; }
+            for (y = 0; y < h; y++) {
+                out[y * w + x] = sum / cnt;
+                var addY = y + r + 1, subY = y - r;
+                if (addY < h) { sum += tmp[addY * w + x]; cnt++; }
+                if (subY >= 0) { sum -= tmp[subY * w + x]; cnt--; }
+            }
+        }
+        return out;
+    }
+
+    function otsuThreshold(values, n, maxValue) {
+        var bins = 256, hist = new Float64Array(bins), i;
+        for (i = 0; i < n; i++) {
+            var b = Math.min(bins - 1, Math.max(0, Math.floor(values[i] / maxValue * (bins - 1))));
+            hist[b]++;
+        }
+        var total = n, sumAll = 0;
+        for (i = 0; i < bins; i++) sumAll += i * hist[i];
+        var sumB = 0, wB = 0, best = -1, bestT = 0;
+        for (i = 0; i < bins; i++) {
+            wB += hist[i];
+            if (!wB) continue;
+            var wF = total - wB;
+            if (!wF) break;
+            sumB += i * hist[i];
+            var mB = sumB / wB, mF = (sumAll - sumB) / wF;
+            var between = wB * wF * (mB - mF) * (mB - mF);
+            if (between > best) { best = between; bestT = i; }
+        }
+        return (bestT + 0.5) / (bins - 1) * maxValue;
+    }
+
+    function dilate(mask, w, h, r) {
+        var tmp = new Uint8Array(w * h), out = new Uint8Array(w * h), x, y, k;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                var v = 0;
+                for (k = -r; k <= r && !v; k++) {
+                    var xx = x + k;
+                    if (xx >= 0 && xx < w && mask[y * w + xx]) v = 1;
+                }
+                tmp[y * w + x] = v;
+            }
+        }
+        for (x = 0; x < w; x++) {
+            for (y = 0; y < h; y++) {
+                var v2 = 0;
+                for (k = -r; k <= r && !v2; k++) {
+                    var yy = y + k;
+                    if (yy >= 0 && yy < h && tmp[yy * w + x]) v2 = 1;
+                }
+                out[y * w + x] = v2;
+            }
+        }
+        return out;
+    }
+
+    function erode(mask, w, h, r) {
+        var inv = new Uint8Array(w * h), i;
+        for (i = 0; i < inv.length; i++) inv[i] = mask[i] ? 0 : 1;
+        var d = dilate(inv, w, h, r);
+        for (i = 0; i < d.length; i++) d[i] = d[i] ? 0 : 1;
+        return d;
+    }
+
+    // Everything that cannot be reached from the photo border through empty pixels becomes filled.
+    function fillHoles(mask, w, h) {
+        var seen = new Uint8Array(w * h), stack = new Int32Array(w * h), sp = 0, i, x, y;
+        function push(p) { if (!seen[p] && !mask[p]) { seen[p] = 1; stack[sp++] = p; } }
+        for (x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+        for (y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+        while (sp) {
+            var p = stack[--sp], px = p % w, py = (p / w) | 0;
+            if (px > 0) push(p - 1);
+            if (px < w - 1) push(p + 1);
+            if (py > 0) push(p - w);
+            if (py < h - 1) push(p + w);
+        }
+        var out = new Uint8Array(w * h);
+        for (i = 0; i < out.length; i++) out[i] = seen[i] ? 0 : 1;
+        return out;
+    }
+
+    // Largest connected blob; returns {area, hullPoints source pixels} or null
+    function largestBlob(mask, w, h) {
+        var label = new Int32Array(w * h), stack = new Int32Array(w * h);
+        var bestArea = 0, bestId = 0, id = 0, i;
+        for (i = 0; i < w * h; i++) {
+            if (!mask[i] || label[i]) continue;
+            id++;
+            var sp = 0, area = 0;
+            stack[sp++] = i; label[i] = id;
+            while (sp) {
+                var p = stack[--sp]; area++;
+                var px = p % w, py = (p / w) | 0, q;
+                if (px > 0) { q = p - 1; if (mask[q] && !label[q]) { label[q] = id; stack[sp++] = q; } }
+                if (px < w - 1) { q = p + 1; if (mask[q] && !label[q]) { label[q] = id; stack[sp++] = q; } }
+                if (py > 0) { q = p - w; if (mask[q] && !label[q]) { label[q] = id; stack[sp++] = q; } }
+                if (py < h - 1) { q = p + w; if (mask[q] && !label[q]) { label[q] = id; stack[sp++] = q; } }
+            }
+            if (area > bestArea) { bestArea = area; bestId = id; }
+        }
+        if (!bestId) return null;
+        // outline pixels: left-most / right-most of every row and top-most / bottom-most of every column
+        var pts = [], y, x;
+        for (y = 0; y < h; y++) {
+            var lo = -1, hi = -1;
+            for (x = 0; x < w; x++) {
+                if (label[y * w + x] === bestId) { if (lo < 0) lo = x; hi = x; }
+            }
+            if (lo >= 0) { pts.push({ x: lo, y: y + 0.5 }); pts.push({ x: hi + 1, y: y + 0.5 }); }
+        }
+        for (x = 0; x < w; x++) {
+            var top = -1, bot = -1;
+            for (y = 0; y < h; y++) {
+                if (label[y * w + x] === bestId) { if (top < 0) top = y; bot = y; }
+            }
+            if (top >= 0) { pts.push({ x: x + 0.5, y: top }); pts.push({ x: x + 0.5, y: bot + 1 }); }
+        }
+        return { area: bestArea, points: pts };
+    }
+
+    function convexHull(points) {
+        var pts = points.slice().sort(function (a, b) { return a.x - b.x || a.y - b.y; });
+        if (pts.length < 3) return pts;
+        function cross(o, a, b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); }
+        var lower = [], upper = [], i;
+        for (i = 0; i < pts.length; i++) {
+            while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], pts[i]) <= 0) lower.pop();
+            lower.push(pts[i]);
+        }
+        for (i = pts.length - 1; i >= 0; i--) {
+            while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], pts[i]) <= 0) upper.pop();
+            upper.push(pts[i]);
+        }
+        upper.pop(); lower.pop();
+        return lower.concat(upper);
+    }
+
+    function polyArea(p) {
+        var a = 0, i;
+        for (i = 0; i < p.length; i++) { var j = (i + 1) % p.length; a += p[i].x * p[j].y - p[j].x * p[i].y; }
+        return Math.abs(a) / 2;
+    }
+
+    function distToLine(p, a, b) {
+        var dx = b.x - a.x, dy = b.y - a.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
+        return Math.abs(dy * (p.x - a.x) - dx * (p.y - a.y)) / len;
+    }
+
+    function dpChain(pts, i0, i1, eps, keep) {
+        var maxD = 0, idx = -1, i;
+        for (i = i0 + 1; i < i1; i++) {
+            var d = distToLine(pts[i % pts.length], pts[i0 % pts.length], pts[i1 % pts.length]);
+            if (d > maxD) { maxD = d; idx = i; }
+        }
+        if (idx >= 0 && maxD > eps) {
+            dpChain(pts, i0, idx, eps, keep);
+            keep[idx % pts.length] = 1;
+            dpChain(pts, idx, i1, eps, keep);
+        }
+    }
+
+    // Reduce a closed convex polygon to at most 4 corners
+    function approxQuad(hull) {
+        var n = hull.length;
+        if (n < 4) return null;
+        var i, far = 0, farD = -1;
+        for (i = 1; i < n; i++) {
+            var dx = hull[i].x - hull[0].x, dy = hull[i].y - hull[0].y, d = dx * dx + dy * dy;
+            if (d > farD) { farD = d; far = i; }
+        }
+        var perimeter = 0;
+        for (i = 0; i < n; i++) {
+            var j = (i + 1) % n;
+            perimeter += Math.hypot(hull[i].x - hull[j].x, hull[i].y - hull[j].y);
+        }
+        var eps = perimeter * 0.004, keep;
+        for (var iter = 0; iter < 60; iter++) {
+            keep = new Uint8Array(n);
+            keep[0] = 1; keep[far] = 1;
+            dpChain(hull, 0, far, eps, keep);
+            dpChain(hull, far, n, eps, keep);
+            var cnt = 0;
+            for (i = 0; i < n; i++) cnt += keep[i];
+            if (cnt <= 4) {
+                if (cnt < 4) return null;
+                var out = [];
+                for (i = 0; i < n; i++) if (keep[i]) out.push({ x: hull[i].x, y: hull[i].y });
+                return out;
+            }
+            eps *= 1.18;
+        }
+        return null;
+    }
+
+    function simplifyClosed(hull, eps) {
+        var n = hull.length, i, far = 0, farD = -1;
+        for (i = 1; i < n; i++) {
+            var dx = hull[i].x - hull[0].x, dy = hull[i].y - hull[0].y, d = dx * dx + dy * dy;
+            if (d > farD) { farD = d; far = i; }
+        }
+        var keep = new Uint8Array(n);
+        keep[0] = 1; keep[far] = 1;
+        dpChain(hull, 0, far, eps, keep);
+        dpChain(hull, far, n, eps, keep);
+        var out = [];
+        for (i = 0; i < n; i++) if (keep[i]) out.push({ x: hull[i].x, y: hull[i].y });
+        return out;
+    }
+
+    function edgeAngle(p0, p1, p2) {
+        var ax = p1.x - p0.x, ay = p1.y - p0.y, bx = p2.x - p1.x, by = p2.y - p1.y;
+        var d = (ax * bx + ay * by) / ((Math.hypot(ax, ay) * Math.hypot(bx, by)) || 1);
+        return Math.acos(Math.max(-1, Math.min(1, d))) * 180 / Math.PI;
+    }
+
+    // Find the 4 long straight sides of the page and intersect them: corners that are
+    // rounded, shadowed or cut off in the mask are recovered this way.
+    function fitQuadByLines(hull, outline, w, h) {
+        var diag = Math.hypot(w, h);
+        var poly = simplifyClosed(hull, diag * 0.006), changed = true, i;
+        while (changed && poly.length > 4) {
+            changed = false;
+            for (i = 0; i < poly.length; i++) {
+                var pr = poly[(i + poly.length - 1) % poly.length], nx = poly[(i + 1) % poly.length];
+                if (edgeAngle(pr, poly[i], nx) < 14) { poly.splice(i, 1); changed = true; break; }
+            }
+        }
+        if (poly.length < 4) return null;
+        var edges = [];
+        for (i = 0; i < poly.length; i++) {
+            var a = poly[i], b = poly[(i + 1) % poly.length];
+            edges.push({ i: i, a: a, b: b, len: Math.hypot(a.x - b.x, a.y - b.y) });
+        }
+        edges.sort(function (p, q) { return q.len - p.len; });
+        var chosen = edges.slice(0, 4).sort(function (p, q) { return p.i - q.i; });
+        var tol = diag * 0.012, lines = [];
+        chosen.forEach(function (e) {
+            var dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, L2 = dx * dx + dy * dy, near = [];
+            for (var k = 0; k < outline.length; k++) {
+                var t = ((outline[k].x - e.a.x) * dx + (outline[k].y - e.a.y) * dy) / L2;
+                if (t < 0.08 || t > 0.92) continue;
+                if (distToLine(outline[k], e.a, e.b) <= tol) near.push(outline[k]);
+            }
+            if (near.length < 4) near = [e.a, e.b];
+            var mx = 0, my = 0, j;
+            for (j = 0; j < near.length; j++) { mx += near[j].x; my += near[j].y; }
+            mx /= near.length; my /= near.length;
+            var sxx = 0, syy = 0, sxy = 0;
+            for (j = 0; j < near.length; j++) {
+                var ux = near[j].x - mx, uy = near[j].y - my;
+                sxx += ux * ux; syy += uy * uy; sxy += ux * uy;
+            }
+            var ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+            lines.push({ px: mx, py: my, dx: Math.cos(ang), dy: Math.sin(ang) });
+        });
+        var corners = [];
+        for (i = 0; i < 4; i++) {
+            var l1 = lines[i], l2 = lines[(i + 1) % 4];
+            var den = l1.dx * l2.dy - l1.dy * l2.dx;
+            if (Math.abs(den) < 0.3) return null;
+            var t1 = ((l2.px - l1.px) * l2.dy - (l2.py - l1.py) * l2.dx) / den;
+            var c = { x: l1.px + t1 * l1.dx, y: l1.py + t1 * l1.dy };
+            if (c.x < -0.12 * w || c.x > 1.12 * w || c.y < -0.12 * h || c.y > 1.12 * h) return null;
+            corners.push(c);
+        }
+        var ratio = polyArea(corners) / (polyArea(hull) || 1);
+        if (ratio < 0.95 || ratio > 1.3) return null;
+        return corners;
+    }
+
+    // Fallback: smallest rotated rectangle around the hull
+    function minAreaRect(hull) {
+        var best = null, deg;
+        for (deg = 0; deg < 90; deg += 1) {
+            var t = deg * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+            var minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+            for (var i = 0; i < hull.length; i++) {
+                var u = hull[i].x * c + hull[i].y * s, v = -hull[i].x * s + hull[i].y * c;
+                if (u < minX) minX = u; if (u > maxX) maxX = u;
+                if (v < minY) minY = v; if (v > maxY) maxY = v;
+            }
+            var area = (maxX - minX) * (maxY - minY);
+            if (!best || area < best.area) best = { area: area, c: c, s: s, minX: minX, maxX: maxX, minY: minY, maxY: maxY };
+        }
+        function back(u, v) { return { x: u * best.c - v * best.s, y: u * best.s + v * best.c }; }
+        return [back(best.minX, best.minY), back(best.maxX, best.minY), back(best.maxX, best.maxY), back(best.minX, best.maxY)];
+    }
+
+    // order: top-left, top-right, bottom-right, bottom-left
+    function orderCorners(p) {
+        var cx = 0, cy = 0, i;
+        for (i = 0; i < 4; i++) { cx += p[i].x / 4; cy += p[i].y / 4; }
+        var s = p.slice().sort(function (a, b) { return Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx); });
+        var start = 0, bestSum = 1e18;
+        for (i = 0; i < 4; i++) { var sum = s[i].x + s[i].y; if (sum < bestSum) { bestSum = sum; start = i; } }
+        return [s[start], s[(start + 1) % 4], s[(start + 2) % 4], s[(start + 3) % 4]];
+    }
+
+    // ---------- page detection ----------
+
+    var debugLog = [];
+    function quadFromMask(mask, w, h) {
+        var closed = erode(dilate(mask, w, h, 3), w, h, 3);
+        var filled = fillHoles(closed, w, h);
+        var blob = largestBlob(filled, w, h);
+        if (!blob || blob.area < w * h * 0.12) { debugLog.push("small blob " + (blob ? (blob.area / (w * h)).toFixed(2) : "none")); return null; }
+        var hull = convexHull(blob.points);
+        var quad = fitQuadByLines(hull, blob.points, w, h) || approxQuad(hull) || minAreaRect(hull);
+        if (!quad) { debugLog.push("no quad"); return null; }
+        quad = orderCorners(quad);
+        var quadArea = polyArea(quad);
+        if (!quadArea) return null;
+        var ratio = quadArea / (w * h);
+        var fit = blob.area / quadArea;
+        var minSide = Math.min(w, h) * 0.12, i;
+        for (i = 0; i < 4; i++) {
+            var j = (i + 1) % 4;
+            if (Math.hypot(quad[i].x - quad[j].x, quad[i].y - quad[j].y) < minSide) return null;
+        }
+        if (ratio > 0.985 || fit < 0.78 || fit > 1.1) { debugLog.push("rejected ratio " + ratio.toFixed(2) + " fit " + fit.toFixed(2)); return null; }
+        debugLog.push({ ratio: ratio, fit: fit, q: quad.map(function (pt) { return [pt.x / w, pt.y / h]; }) });
+        return { quad: quad, fit: fit, score: ratio * (1 - Math.abs(1 - fit)) };
+    }
+
+    function detectDocument(canvas) {
+        debugLog.length = 0;
+        var scale = Math.min(1, DETECT_SIZE / Math.max(canvas.width, canvas.height));
+        var w = Math.max(16, Math.round(canvas.width * scale)), h = Math.max(16, Math.round(canvas.height * scale));
+        var small = document.createElement("canvas");
+        small.width = w; small.height = h;
+        var sctx = small.getContext("2d");
+        sctx.drawImage(canvas, 0, 0, w, h);
+        var data = sctx.getImageData(0, 0, w, h).data;
+        var n = w * h, i, x, y;
+        var R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n), gray = new Float32Array(n);
+        for (i = 0; i < n; i++) {
+            R[i] = data[i * 4]; G[i] = data[i * 4 + 1]; B[i] = data[i * 4 + 2];
+            gray[i] = 0.299 * R[i] + 0.587 * G[i] + 0.114 * B[i];
+        }
+        R = boxBlur(R, w, h, 2); G = boxBlur(G, w, h, 2); B = boxBlur(B, w, h, 2);
+        var gb = boxBlur(gray, w, h, 2);
+        var candidates = [], mask, q;
+
+        // A) page is brighter than what is around it
+        var t = otsuThreshold(gb, n, 255);
+        mask = new Uint8Array(n);
+        for (i = 0; i < n; i++) mask[i] = gb[i] > t ? 1 : 0;
+        q = quadFromMask(mask, w, h); if (q) candidates.push(q);
+
+        // B) page has a different colour than the photo border (table, cloth, floor)
+        var ring = Math.max(2, Math.round(Math.min(w, h) * 0.04)), rs = [], gs = [], bs = [];
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                if (x < ring || y < ring || x >= w - ring || y >= h - ring) {
+                    rs.push(R[y * w + x]); gs.push(G[y * w + x]); bs.push(B[y * w + x]);
+                }
+            }
+        }
+        function med(a) { a.sort(function (p, q2) { return p - q2; }); return a[a.length >> 1]; }
+        var mr = med(rs), mg = med(gs), mb = med(bs);
+        var dist = new Float32Array(n), dmax = 1;
+        for (i = 0; i < n; i++) {
+            dist[i] = Math.sqrt((R[i] - mr) * (R[i] - mr) + (G[i] - mg) * (G[i] - mg) + (B[i] - mb) * (B[i] - mb));
+            if (dist[i] > dmax) dmax = dist[i];
+        }
+        var td = Math.max(18, otsuThreshold(dist, n, dmax));
+        mask = new Uint8Array(n);
+        for (i = 0; i < n; i++) mask[i] = dist[i] > td ? 1 : 0;
+        q = quadFromMask(mask, w, h); if (q) candidates.push(q);
+
+        // C) page outline is a strong edge; everything outside the outline is background
+        var mag = new Float32Array(n), sum = 0, sum2 = 0;
+        for (y = 1; y < h - 1; y++) {
+            for (x = 1; x < w - 1; x++) {
+                var p = y * w + x;
+                var gx = -gb[p - w - 1] + gb[p - w + 1] - 2 * gb[p - 1] + 2 * gb[p + 1] - gb[p + w - 1] + gb[p + w + 1];
+                var gy = -gb[p - w - 1] - 2 * gb[p - w] - gb[p - w + 1] + gb[p + w - 1] + 2 * gb[p + w] + gb[p + w + 1];
+                mag[p] = Math.sqrt(gx * gx + gy * gy);
+                sum += mag[p]; sum2 += mag[p] * mag[p];
+            }
+        }
+        var mean = sum / n, sd = Math.sqrt(Math.max(0, sum2 / n - mean * mean));
+        var te = Math.max(14, mean + 0.8 * sd);
+        var edge = new Uint8Array(n);
+        for (i = 0; i < n; i++) edge[i] = mag[i] > te ? 1 : 0;
+        edge = dilate(edge, w, h, 2);
+        var seen = new Uint8Array(n), stack = new Int32Array(n), sp = 0;
+        function push(p2) { if (!seen[p2] && !edge[p2]) { seen[p2] = 1; stack[sp++] = p2; } }
+        for (x = 0; x < w; x++) { push(x); push((h - 1) * w + x); }
+        for (y = 0; y < h; y++) { push(y * w); push(y * w + w - 1); }
+        while (sp) {
+            var pp = stack[--sp], ppx = pp % w, ppy = (pp / w) | 0;
+            if (ppx > 0) push(pp - 1);
+            if (ppx < w - 1) push(pp + 1);
+            if (ppy > 0) push(pp - w);
+            if (ppy < h - 1) push(pp + w);
+        }
+        mask = new Uint8Array(n);
+        for (i = 0; i < n; i++) mask[i] = seen[i] ? 0 : 1;
+        mask = erode(mask, w, h, 4); // takes back the dilation of the outline and the blur of the edge
+        q = quadFromMask(mask, w, h); if (q) candidates.push(q);
+
+        if (!candidates.length) return null;
+
+        // The three methods should agree. Pick the result that most agrees with the others.
+        function quadMask(quad) {
+            var cv = document.createElement("canvas");
+            cv.width = w; cv.height = h;
+            var c2 = cv.getContext("2d");
+            c2.fillStyle = "#000"; c2.beginPath();
+            c2.moveTo(quad[0].x, quad[0].y);
+            for (var k = 1; k < 4; k++) c2.lineTo(quad[k].x, quad[k].y);
+            c2.closePath(); c2.fill();
+            var d2 = c2.getImageData(0, 0, w, h).data, m = new Uint8Array(w * h);
+            for (var k2 = 0; k2 < w * h; k2++) m[k2] = d2[k2 * 4 + 3] > 127 ? 1 : 0;
+            return m;
+        }
+        function overlap(a, b) {
+            var inter = 0, uni = 0;
+            for (var k = 0; k < a.length; k++) { if (a[k] && b[k]) inter++; if (a[k] || b[k]) uni++; }
+            return uni ? inter / uni : 0;
+        }
+        var masks = candidates.map(function (cd) { return quadMask(cd.quad); });
+        var best = null, bestScore = -1, ci, cj;
+        for (ci = 0; ci < candidates.length; ci++) {
+            var agree = 0;
+            for (cj = 0; cj < candidates.length; cj++) if (cj !== ci) agree += overlap(masks[ci], masks[cj]);
+            var others = candidates.length - 1;
+            agree = others ? agree / others : 0;
+            if (others ? agree < 0.55 : candidates[ci].fit < 0.9) continue;
+            var sc = (others ? agree : 0.7) * (1 - Math.abs(1 - candidates[ci].fit));
+            if (sc > bestScore) { bestScore = sc; best = candidates[ci]; }
+        }
+        if (!best) return null;
+        return best.quad.map(function (pt) {
+            return { x: Math.min(1, Math.max(0, pt.x / w)), y: Math.min(1, Math.max(0, pt.y / h)) };
+        });
+    }
+
+    // ---------- straighten the page ----------
+
+    function warpPage(srcCanvas, quadNorm) {
+        var W0 = srcCanvas.width, H0 = srcCanvas.height;
+        var q = quadNorm.map(function (p) { return { x: p.x * W0, y: p.y * H0 }; });
+        function len(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+        var outW = Math.max(len(q[0], q[1]), len(q[3], q[2]));
+        var outH = Math.max(len(q[0], q[3]), len(q[1], q[2]));
+        var k = Math.min(1, MAX_OUTPUT / Math.max(outW, outH));
+        outW = Math.max(32, Math.round(outW * k)); outH = Math.max(32, Math.round(outH * k));
+
+        var x0 = q[0].x, y0 = q[0].y, x1 = q[1].x, y1 = q[1].y, x2 = q[2].x, y2 = q[2].y, x3 = q[3].x, y3 = q[3].y;
+        var sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3, a, b, c, d, e, f, g, hh;
+        if (Math.abs(sx) < 1e-9 && Math.abs(sy) < 1e-9) {
+            a = x1 - x0; b = x3 - x0; c = x0; d = y1 - y0; e = y3 - y0; f = y0; g = 0; hh = 0;
+        } else {
+            var dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+            var den = dx1 * dy2 - dx2 * dy1;
+            g = (sx * dy2 - dx2 * sy) / den;
+            hh = (dx1 * sy - sx * dy1) / den;
+            a = x1 - x0 + g * x1; b = x3 - x0 + hh * x3; c = x0;
+            d = y1 - y0 + g * y1; e = y3 - y0 + hh * y3; f = y0;
+        }
+
+        var sdata = srcCanvas.getContext("2d").getImageData(0, 0, W0, H0).data;
+        var out = document.createElement("canvas");
+        out.width = outW; out.height = outH;
+        var octx = out.getContext("2d");
+        var odata = octx.createImageData(outW, outH), od = odata.data;
+        var X, Y;
+        for (Y = 0; Y < outH; Y++) {
+            var v = (Y + 0.5) / outH;
+            for (X = 0; X < outW; X++) {
+                var u = (X + 0.5) / outW;
+                var wgt = g * u + hh * v + 1;
+                var sxp = (a * u + b * v + c) / wgt - 0.5, syp = (d * u + e * v + f) / wgt - 0.5;
+                var ix = Math.floor(sxp), iy = Math.floor(syp), fx = sxp - ix, fy = syp - iy;
+                var ix1 = ix + 1, iy1 = iy + 1;
+                if (ix < 0) ix = 0; if (iy < 0) iy = 0; if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+                if (ix >= W0) ix = W0 - 1; if (ix1 >= W0) ix1 = W0 - 1;
+                if (iy >= H0) iy = H0 - 1; if (iy1 >= H0) iy1 = H0 - 1;
+                var i00 = (iy * W0 + ix) * 4, i10 = (iy * W0 + ix1) * 4, i01 = (iy1 * W0 + ix) * 4, i11 = (iy1 * W0 + ix1) * 4;
+                var o = (Y * outW + X) * 4;
+                for (var ch = 0; ch < 3; ch++) {
+                    var top = sdata[i00 + ch] * (1 - fx) + sdata[i10 + ch] * fx;
+                    var bot = sdata[i01 + ch] * (1 - fx) + sdata[i11 + ch] * fx;
+                    od[o + ch] = top * (1 - fy) + bot * fy;
+                }
+                od[o + 3] = 255;
+            }
+        }
+        octx.putImageData(odata, 0, 0);
+        return out;
+    }
+
+    // ---------- loading the photo ----------
+
+    function loadPhoto(file) {
+        function toCanvas(source, w, h) {
+            var k = Math.min(1, MAX_SOURCE / Math.max(w, h));
+            var cv = document.createElement("canvas");
+            cv.width = Math.max(1, Math.round(w * k)); cv.height = Math.max(1, Math.round(h * k));
+            cv.getContext("2d").drawImage(source, 0, 0, cv.width, cv.height);
+            return cv;
+        }
+        function viaImage() {
+            return new Promise(function (resolve, reject) {
+                var url = URL.createObjectURL(file), img = new Image();
+                img.onload = function () { var cv = toCanvas(img, img.naturalWidth, img.naturalHeight); URL.revokeObjectURL(url); resolve(cv); };
+                img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("Cannot open photo")); };
+                img.src = url;
+            });
+        }
+        if (typeof createImageBitmap === "function") {
+            return createImageBitmap(file, { imageOrientation: "from-image" }).then(function (bmp) {
+                var cv = toCanvas(bmp, bmp.width, bmp.height);
+                if (bmp.close) bmp.close();
+                return cv;
+            }).catch(viaImage);
+        }
+        return viaImage();
+    }
+
+    // ---------- crop screen ----------
+
+    function showCropScreen(srcCanvas, startQuad, detected) {
+        return new Promise(function (resolve) {
+            var accent = "#57c6a5";
+            var quad = startQuad.map(function (p) { return { x: p.x, y: p.y }; });
+            var originalQuad = startQuad.map(function (p) { return { x: p.x, y: p.y }; });
+
+            var overlay = document.createElement("div");
+            overlay.id = "docCropOverlay";
+            overlay.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#070d18;color:#eef4ff;" +
+                "display:flex;flex-direction:column;align-items:center;padding:10px;box-sizing:border-box;overflow:auto;font:15px/1.4 system-ui,sans-serif";
+
+            var title = document.createElement("div");
+            title.textContent = "Crop to document";
+            title.style.cssText = "font-weight:800;font-size:18px;margin:4px 0 2px";
+            var hint = document.createElement("div");
+            hint.style.cssText = "font-size:13px;color:" + (detected ? "#9aabc2" : "#f2c879") + ";text-align:center;margin-bottom:8px";
+            hint.textContent = detected ? "Page found. Drag the corners if the outline is not exact."
+                                        : "Page edges not found. Drag the 4 corners onto the page.";
+
+            var canvas = document.createElement("canvas");
+            canvas.style.cssText = "touch-action:none;border-radius:8px;background:#000;max-width:100%";
+            var ctx = canvas.getContext("2d");
+
+            var row = document.createElement("div");
+            row.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:10px;width:100%";
+            function makeButton(text, primary) {
+                var b = document.createElement("button");
+                b.type = "button";
+                b.textContent = text;
+                b.style.cssText = "margin:0;padding:12px 16px;border-radius:10px;border:1px solid " + (primary ? accent : "#41617f") +
+                    ";background:" + (primary ? accent : "#203b56") + ";color:" + (primary ? "#062018" : "#e8f2ff") + ";font-weight:800;flex:1 1 130px;max-width:220px";
+                return b;
+            }
+            var okBtn = makeButton("Crop & Add", true);
+            var resetBtn = makeButton("Reset corners", false);
+            var fullBtn = makeButton("Use full photo", false);
+            var cancelBtn = makeButton("Cancel", false);
+            row.appendChild(okBtn); row.appendChild(resetBtn); row.appendChild(fullBtn); row.appendChild(cancelBtn);
+
+            overlay.appendChild(title); overlay.appendChild(hint); overlay.appendChild(canvas); overlay.appendChild(row);
+            document.body.appendChild(overlay);
+
+            var cw = 0, ch = 0, dpr = 1, drag = -1, previousOverflow = document.body.style.overflow;
+            document.body.style.overflow = "hidden";
+
+            function layout() {
+                var availW = Math.max(120, overlay.clientWidth - 20);
+                var availH = Math.max(120, window.innerHeight - 190);
+                var k = Math.min(availW / srcCanvas.width, availH / srcCanvas.height);
+                cw = Math.round(srcCanvas.width * k); ch = Math.round(srcCanvas.height * k);
+                dpr = Math.min(2.5, window.devicePixelRatio || 1);
+                canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+                canvas.style.width = cw + "px"; canvas.style.height = ch + "px";
+                draw();
+            }
+
+            function draw() {
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                ctx.clearRect(0, 0, cw, ch);
+                ctx.drawImage(srcCanvas, 0, 0, cw, ch);
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(0, 0, cw, ch);
+                ctx.moveTo(quad[0].x * cw, quad[0].y * ch);
+                for (var i = 3; i >= 0; i--) ctx.lineTo(quad[i].x * cw, quad[i].y * ch);
+                ctx.closePath();
+                ctx.fillStyle = "rgba(0,0,0,0.5)";
+                ctx.fill("evenodd");
+                ctx.restore();
+                ctx.beginPath();
+                ctx.moveTo(quad[0].x * cw, quad[0].y * ch);
+                for (var j = 1; j < 4; j++) ctx.lineTo(quad[j].x * cw, quad[j].y * ch);
+                ctx.closePath();
+                ctx.lineWidth = 2.5; ctx.strokeStyle = accent; ctx.stroke();
+                for (var m = 0; m < 4; m++) {
+                    ctx.beginPath();
+                    ctx.arc(quad[m].x * cw, quad[m].y * ch, 13, 0, Math.PI * 2);
+                    ctx.fillStyle = "rgba(87,198,165,0.85)"; ctx.fill();
+                    ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff"; ctx.stroke();
+                }
+                if (drag >= 0) drawLoupe();
+            }
+
+            // zoom circle so the finger does not hide the corner that is being moved
+            function drawLoupe() {
+                var R = 52, px = quad[drag].x * cw, py = quad[drag].y * ch;
+                var lx = px < cw / 2 ? cw - R - 8 : R + 8, ly = ch / 2;
+                var zoom = 3, sw = (R * 2 / zoom) * (srcCanvas.width / cw), sh = (R * 2 / zoom) * (srcCanvas.height / ch);
+                ctx.save();
+                ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2); ctx.clip();
+                ctx.fillStyle = "#000"; ctx.fillRect(lx - R, ly - R, R * 2, R * 2);
+                ctx.drawImage(srcCanvas, quad[drag].x * srcCanvas.width - sw / 2, quad[drag].y * srcCanvas.height - sh / 2, sw, sh, lx - R, ly - R, R * 2, R * 2);
+                ctx.restore();
+                ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2);
+                ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff"; ctx.stroke();
+                ctx.beginPath();
+                ctx.moveTo(lx - 10, ly); ctx.lineTo(lx + 10, ly); ctx.moveTo(lx, ly - 10); ctx.lineTo(lx, ly + 10);
+                ctx.lineWidth = 1.5; ctx.strokeStyle = "#57c6a5"; ctx.stroke();
+            }
+
+            function pointer(ev) {
+                var r = canvas.getBoundingClientRect();
+                return { x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height };
+            }
+
+            canvas.addEventListener("pointerdown", function (ev) {
+                var p = pointer(ev), best = -1, bestD = 1e9;
+                for (var i = 0; i < 4; i++) {
+                    var dx = (quad[i].x - p.x) * cw, dy = (quad[i].y - p.y) * ch, d = Math.sqrt(dx * dx + dy * dy);
+                    if (d < bestD) { bestD = d; best = i; }
+                }
+                if (bestD <= 48) {
+                    drag = best; draw();
+                    try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+                    ev.preventDefault();
+                }
+            });
+            canvas.addEventListener("pointermove", function (ev) {
+                if (drag < 0) return;
+                var p = pointer(ev);
+                quad[drag].x = Math.min(1, Math.max(0, p.x));
+                quad[drag].y = Math.min(1, Math.max(0, p.y));
+                draw();
+                ev.preventDefault();
+            });
+            function endDrag() { drag = -1; draw(); }
+            canvas.addEventListener("pointerup", endDrag);
+            canvas.addEventListener("pointercancel", endDrag);
+            window.addEventListener("resize", layout);
+
+            function close(result) {
+                window.removeEventListener("resize", layout);
+                document.body.style.overflow = previousOverflow;
+                overlay.remove();
+                resolve(result);
+            }
+
+            okBtn.addEventListener("click", function () {
+                okBtn.disabled = true; okBtn.textContent = "Working...";
+                setTimeout(function () { close({ action: "crop", quad: quad.map(function (p) { return { x: p.x, y: p.y }; }) }); }, 30);
+            });
+            resetBtn.addEventListener("click", function () {
+                quad = originalQuad.map(function (p) { return { x: p.x, y: p.y }; });
+                draw();
+            });
+            fullBtn.addEventListener("click", function () { close({ action: "full" }); });
+            cancelBtn.addEventListener("click", function () { close({ action: "cancel" }); });
+
+            layout();
+        });
+    }
+
+    // Returns a File to add to the list, or null when the user cancels.
+    function processCameraPhoto(file) {
+        return loadPhoto(file).then(function (srcCanvas) {
+            var found = null;
+            try { found = detectDocument(srcCanvas); } catch (err) { found = null; }
+            var inset = 0.05;
+            var start = found || [{ x: inset, y: inset }, { x: 1 - inset, y: inset }, { x: 1 - inset, y: 1 - inset }, { x: inset, y: 1 - inset }];
+            return showCropScreen(srcCanvas, start, !!found).then(function (res) {
+                if (res.action === "cancel") return null;
+                if (res.action === "full") return file;
+                var page = warpPage(srcCanvas, res.quad);
+                return new Promise(function (resolve) {
+                    page.toBlob(function (blob) {
+                        resolve(blob ? new File([blob], "Page.jpg", { type: "image/jpeg" }) : file);
+                    }, "image/jpeg", 0.92);
+                });
+            });
+        }).catch(function () { return file; });
+    }
+
+    window.__docCrop = { debugLog: debugLog, detect: detectDocument, warp: warpPage, process: processCameraPhoto, load: loadPhoto };
+})();
+
 // Take a photo with the camera: each photo is added to the list.
 (function setupCameraButton() {
     const cameraInput = document.createElement("input");
@@ -386,16 +1118,22 @@ function renderSelectedImages() {
         cameraInput.click();
     });
 
-    function afterCamera() {
+    async function afterCamera() {
         const taken = Array.from(cameraInput.files || []);
         if (!taken.length) return;
-        taken.forEach(function (f, i) {
+        for (let i = 0; i < taken.length; i++) {
+            // find the page, let the user adjust the corners, then keep only the page
+            let result = taken[i];
+            if (window.__docCrop) {
+                try { result = await window.__docCrop.process(taken[i]); } catch (e) { result = taken[i]; }
+            }
+            if (!result) continue; // user pressed Cancel
             // camera files often all have the same name; give each a clear name
-            const named = new File([f], "Photo_" + (selectedImages.length + i + 1) + ".jpg", {
-                type: f.type || "image/jpeg"
+            const named = new File([result], "Photo_" + (selectedImages.length + 1) + ".jpg", {
+                type: result.type || "image/jpeg"
             });
             selectedImages.push(named);
-        });
+        }
         cameraInput.value = "";
         renderSelectedImages();
     }
