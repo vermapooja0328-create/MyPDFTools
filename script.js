@@ -2018,7 +2018,28 @@ compressPDFButton.addEventListener("click", async function () {
 
         checkCancel(compressTask);
 
-        const blob = output.output("blob");
+        let blob = output.output("blob");
+        let keptOriginal = false;
+
+        // Pages with mostly text can become bigger when turned into pictures.
+        // In that case try a lossless clean-up, and if that is not smaller either, keep the original.
+        if (blob.size >= file.size) {
+            compressionResult.textContent = "Optimizing...";
+            let best = file;
+            try {
+                if (window.PDFLib) {
+                    const doc = await PDFLib.PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
+                    const lossless = await doc.save({ useObjectStreams: true });
+                    if (lossless.length < best.size) {
+                        best = new Blob([lossless], { type: "application/pdf" });
+                    }
+                }
+            } catch (e) { /* keep the original */ }
+            if (best.size < blob.size) {
+                blob = best;
+                keptOriginal = best === file;
+            }
+        }
 
         checkCancel(compressTask);
 
@@ -2057,7 +2078,7 @@ compressPDFButton.addEventListener("click", async function () {
 
         p3.textContent = difference > 0
             ? "Size Reduced: " + percent.toFixed(2) + "%"
-            : "New PDF is larger than the original.";
+            : "This PDF is already well compressed. Your original size is kept.";
 
         compressionResult.appendChild(p3);
 
