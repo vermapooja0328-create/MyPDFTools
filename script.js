@@ -57,6 +57,8 @@ const excelToPdfResult = document.getElementById("excelToPdfResult");
 const excelPdfOrientation = document.getElementById("excelPdfOrientation");
 
 let selectedImages = [];
+// camera photos remember the original picture and the page corners, so the crop can be adjusted later
+const photoMeta = new WeakMap();
 
 if (window.pdfjsLib) {
     pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -330,7 +332,7 @@ function renderSelectedImages() {
 
     imagePreview.appendChild(heading);
 
-    selectedImages.forEach(function (file) {
+    selectedImages.forEach(function (file, index) {
         const box = document.createElement("div");
         box.className = "preview-item";
 
@@ -352,9 +354,165 @@ function renderSelectedImages() {
 
         box.appendChild(img);
         box.appendChild(name);
+
+        if (photoMeta.has(file) && window.__docCrop) {
+            const adjustButton = document.createElement("button");
+            adjustButton.type = "button";
+            adjustButton.textContent = "Adjust crop";
+            adjustButton.addEventListener("click", function () {
+                adjustSelectedPhoto(index);
+            });
+            box.appendChild(adjustButton);
+        }
+
         imagePreview.appendChild(box);
     });
 }
+
+async function adjustSelectedPhoto(index) {
+    const file = selectedImages[index];
+    const meta = photoMeta.get(file);
+    if (!meta) return;
+    const result = await window.__docCrop.adjust(meta.original, meta.quad);
+    if (!result || selectedImages[index] !== file) return;
+    const updated = new File([result.file], file.name, { type: result.file.type || "image/jpeg" });
+    photoMeta.set(updated, { original: meta.original, quad: result.quad });
+    selectedImages[index] = updated;
+    renderSelectedImages();
+}
+
+
+// ==================================================
+// ASK FOR THE FILE NAME BEFORE A FILE IS SAVED
+// Works for every tool: when a converted file is about to download,
+// a small box asks for the name (the normal name is already filled in).
+// ==================================================
+(function setupRenameBeforeDownload() {
+    const SKIP = /^MyPDF_Page_\d+\.jpg$/i; // page-by-page JPG links keep their normal names
+
+    function cleanName(text) {
+        return String(text || "")
+            .replace(/[\\\/:*?"<>|\u0000-\u001f]+/g, "_")
+            .replace(/^[.\s]+|\s+$/g, "")
+            .slice(0, 120);
+    }
+
+    function askFileName(defaultName) {
+        return new Promise(function (resolve) {
+            const dot = defaultName.lastIndexOf(".");
+            const base = dot > 0 ? defaultName.slice(0, dot) : defaultName;
+            const ext = dot > 0 ? defaultName.slice(dot) : "";
+
+            const overlay = document.createElement("div");
+            overlay.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:100000;background:rgba(3,8,16,0.72);" +
+                "display:flex;align-items:center;justify-content:center;padding:14px;box-sizing:border-box;font:15px/1.4 system-ui,sans-serif";
+
+            const card = document.createElement("div");
+            card.style.cssText = "width:100%;max-width:420px;background:#101a2b;color:#eef4ff;border:1px solid #41617f;border-radius:14px;padding:18px;box-sizing:border-box";
+
+            const title = document.createElement("div");
+            title.textContent = "Your file is ready";
+            title.style.cssText = "font-weight:800;font-size:18px;margin-bottom:4px";
+
+            const label = document.createElement("div");
+            label.textContent = "File name (you can rename it):";
+            label.style.cssText = "color:#9aabc2;font-size:13px;margin-bottom:8px";
+
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:6px";
+
+            const input = document.createElement("input");
+            input.type = "text";
+            input.value = base;
+            input.setAttribute("aria-label", "File name");
+            input.style.cssText = "flex:1;min-width:0;margin:0;padding:12px;border-radius:10px;border:1px solid #41617f;background:#0b1424;color:#eef4ff;font-size:16px";
+
+            const extLabel = document.createElement("span");
+            extLabel.textContent = ext;
+            extLabel.style.cssText = "color:#9aabc2;font-weight:700";
+
+            row.appendChild(input);
+            row.appendChild(extLabel);
+
+            const buttons = document.createElement("div");
+            buttons.style.cssText = "display:flex;gap:8px;margin-top:14px";
+
+            function makeButton(text, primary) {
+                const b = document.createElement("button");
+                b.type = "button";
+                b.textContent = text;
+                b.style.cssText = "margin:0;flex:1;padding:12px;border-radius:10px;font-weight:800;border:1px solid " +
+                    (primary ? "#57c6a5" : "#41617f") + ";background:" + (primary ? "#57c6a5" : "#203b56") +
+                    ";color:" + (primary ? "#062018" : "#e8f2ff");
+                return b;
+            }
+            const saveButton = makeButton("Save", true);
+            const cancelButton = makeButton("Don't save", false);
+            buttons.appendChild(saveButton);
+            buttons.appendChild(cancelButton);
+
+            card.appendChild(title);
+            card.appendChild(label);
+            card.appendChild(row);
+            card.appendChild(buttons);
+            overlay.appendChild(card);
+            document.body.appendChild(overlay);
+
+            function finish(value) {
+                overlay.remove();
+                resolve(value);
+            }
+
+            saveButton.addEventListener("click", function () {
+                let name = cleanName(input.value) || cleanName(base) || "File";
+                if (ext && name.toLowerCase().endsWith(ext.toLowerCase())) name = name.slice(0, name.length - ext.length) || "File";
+                finish(name + ext);
+            });
+            cancelButton.addEventListener("click", function () { finish(null); });
+            input.addEventListener("keydown", function (ev) {
+                if (ev.key === "Enter") { ev.preventDefault(); saveButton.click(); }
+                if (ev.key === "Escape") { ev.preventDefault(); cancelButton.click(); }
+            });
+
+            setTimeout(function () { input.focus(); input.select(); }, 60);
+        });
+    }
+
+    document.addEventListener("click", function (ev) {
+        const link = ev.target && ev.target.closest ? ev.target.closest("a[download]") : null;
+        if (!link || link.__nameChosen) return;
+
+        const href = link.getAttribute("href") || "";
+        if (!/^(blob:|data:)/i.test(href)) return;
+
+        const original = link.getAttribute("download") || "File";
+        if (SKIP.test(original)) return;
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+
+        // read the file right now: the tool may free it a few seconds later
+        const blobPromise = fetch(href).then(function (response) { return response.blob(); });
+
+        askFileName(original).then(function (chosen) {
+            if (!chosen) return;
+            blobPromise.then(function (blob) {
+                const url = URL.createObjectURL(blob);
+                const saver = document.createElement("a");
+                saver.href = url;
+                saver.download = chosen;
+                saver.__nameChosen = true;
+                saver.style.display = "none";
+                document.body.appendChild(saver);
+                saver.click();
+                saver.remove();
+                setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+            }).catch(function () {
+                alert("Could not save the file. Please try again.");
+            });
+        });
+    }, true);
+})();
 
 // ==================================================
 // DOCUMENT CROP FOR CAMERA PHOTOS
@@ -913,7 +1071,8 @@ function renderSelectedImages() {
 
     // ---------- crop screen ----------
 
-    function showCropScreen(srcCanvas, startQuad, detected) {
+    function showCropScreen(srcCanvas, startQuad, detected, options) {
+        options = options || {};
         return new Promise(function (resolve) {
             var accent = "#57c6a5";
             var quad = startQuad.map(function (p) { return { x: p.x, y: p.y }; });
@@ -925,12 +1084,12 @@ function renderSelectedImages() {
                 "display:flex;flex-direction:column;align-items:center;padding:10px;box-sizing:border-box;overflow:auto;font:15px/1.4 system-ui,sans-serif";
 
             var title = document.createElement("div");
-            title.textContent = "Crop to document";
+            title.textContent = options.title || "Crop to document";
             title.style.cssText = "font-weight:800;font-size:18px;margin:4px 0 2px";
             var hint = document.createElement("div");
             hint.style.cssText = "font-size:13px;color:" + (detected ? "#9aabc2" : "#f2c879") + ";text-align:center;margin-bottom:8px";
-            hint.textContent = detected ? "Page found. Drag the corners if the outline is not exact."
-                                        : "Page edges not found. Drag the 4 corners onto the page.";
+            hint.textContent = options.hint || (detected ? "Page found. Drag the corners if the outline is not exact."
+                                        : "Page edges not found. Drag the 4 corners onto the page.");
 
             var canvas = document.createElement("canvas");
             canvas.style.cssText = "touch-action:none;border-radius:8px;background:#000;max-width:100%";
@@ -946,7 +1105,7 @@ function renderSelectedImages() {
                     ";background:" + (primary ? accent : "#203b56") + ";color:" + (primary ? "#062018" : "#e8f2ff") + ";font-weight:800;flex:1 1 130px;max-width:220px";
                 return b;
             }
-            var okBtn = makeButton("Crop & Add", true);
+            var okBtn = makeButton(options.okText || "Crop & Add", true);
             var resetBtn = makeButton("Reset corners", false);
             var fullBtn = makeButton("Use full photo", false);
             var cancelBtn = makeButton("Cancel", false);
@@ -1065,27 +1224,77 @@ function renderSelectedImages() {
         });
     }
 
-    // Returns a File to add to the list, or null when the user cancels.
-    function processCameraPhoto(file) {
-        return loadPhoto(file).then(function (srcCanvas) {
-            var found = null;
-            try { found = detectDocument(srcCanvas); } catch (err) { found = null; }
-            var inset = 0.05;
-            var start = found || [{ x: inset, y: inset }, { x: 1 - inset, y: inset }, { x: 1 - inset, y: 1 - inset }, { x: inset, y: 1 - inset }];
-            return showCropScreen(srcCanvas, start, !!found).then(function (res) {
-                if (res.action === "cancel") return null;
-                if (res.action === "full") return file;
-                var page = warpPage(srcCanvas, res.quad);
-                return new Promise(function (resolve) {
-                    page.toBlob(function (blob) {
-                        resolve(blob ? new File([blob], "Page.jpg", { type: "image/jpeg" }) : file);
-                    }, "image/jpeg", 0.92);
-                });
-            });
-        }).catch(function () { return file; });
+    function showBusy(text) {
+        var box = document.createElement("div");
+        box.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:99998;background:rgba(5,10,20,0.7);display:flex;align-items:center;justify-content:center";
+        var card = document.createElement("div");
+        card.textContent = text;
+        card.style.cssText = "background:#16233a;color:#eef4ff;border:1px solid #41617f;border-radius:12px;padding:16px 22px;font:700 16px system-ui,sans-serif";
+        box.appendChild(card);
+        document.body.appendChild(box);
+        return function () { box.remove(); };
     }
 
-    window.__docCrop = { debugLog: debugLog, detect: detectDocument, warp: warpPage, process: processCameraPhoto, load: loadPhoto };
+    function pageToFile(srcCanvas, quad, fallbackFile) {
+        var done = showBusy("Cropping page...");
+        return new Promise(function (resolve) {
+            setTimeout(function () {
+                try {
+                    var page = warpPage(srcCanvas, quad);
+                    page.toBlob(function (blob) {
+                        done();
+                        resolve(blob ? new File([blob], "Page.jpg", { type: "image/jpeg" }) : fallbackFile);
+                    }, "image/jpeg", 0.92);
+                } catch (err) { done(); resolve(fallbackFile); }
+            }, 40);
+        });
+    }
+
+    // Camera photo: the page is found and cut out automatically.
+    // The crop screen opens by itself only when the page edges cannot be found.
+    // Returns { file, original, quad } or null when the user cancels.
+    function processCameraPhoto(file) {
+        var done = showBusy("Finding page...");
+        return loadPhoto(file).then(function (srcCanvas) {
+            return new Promise(function (resolve) { setTimeout(function () { resolve(srcCanvas); }, 30); });
+        }).then(function (srcCanvas) {
+            var found = null;
+            try { found = detectDocument(srcCanvas); } catch (err) { found = null; }
+            done(); done = function () {};
+            if (found) {
+                return pageToFile(srcCanvas, found, file).then(function (cropped) {
+                    return { file: cropped, original: file, quad: found };
+                });
+            }
+            var inset = 0.05;
+            var start = [{ x: inset, y: inset }, { x: 1 - inset, y: inset }, { x: 1 - inset, y: 1 - inset }, { x: inset, y: 1 - inset }];
+            return showCropScreen(srcCanvas, start, false).then(function (res) {
+                if (res.action === "cancel") return null;
+                if (res.action === "full") return { file: file, original: file, quad: start };
+                return pageToFile(srcCanvas, res.quad, file).then(function (cropped) {
+                    return { file: cropped, original: file, quad: res.quad };
+                });
+            });
+        }).catch(function () { done(); return { file: file }; });
+    }
+
+    // Change the corners of a photo that was already added. Returns { file, quad } or null.
+    function adjustPhoto(original, quad) {
+        return loadPhoto(original).then(function (srcCanvas) {
+            return showCropScreen(srcCanvas, quad, true, {
+                title: "Adjust crop", okText: "Save crop",
+                hint: "Drag the corners onto the page, then tap Save crop."
+            }).then(function (res) {
+                if (res.action === "cancel") return null;
+                if (res.action === "full") return { file: original, quad: quad };
+                return pageToFile(srcCanvas, res.quad, original).then(function (cropped) {
+                    return { file: cropped, quad: res.quad };
+                });
+            });
+        }).catch(function () { return null; });
+    }
+
+    window.__docCrop = { debugLog: debugLog, detect: detectDocument, warp: warpPage, process: processCameraPhoto, adjust: adjustPhoto, load: loadPhoto };
 })();
 
 // Take a photo with the camera: each photo is added to the list.
@@ -1122,16 +1331,22 @@ function renderSelectedImages() {
         const taken = Array.from(cameraInput.files || []);
         if (!taken.length) return;
         for (let i = 0; i < taken.length; i++) {
-            // find the page, let the user adjust the corners, then keep only the page
-            let result = taken[i];
+            // the page is found and cut out automatically; the crop screen opens only if it cannot be found
+            let photo = taken[i];
+            try {
+                // keep our own copy in memory so the photo can still be adjusted later
+                photo = new File([await taken[i].arrayBuffer()], taken[i].name || "photo.jpg", { type: taken[i].type || "image/jpeg" });
+            } catch (e) { photo = taken[i]; }
+            let result = { file: photo };
             if (window.__docCrop) {
-                try { result = await window.__docCrop.process(taken[i]); } catch (e) { result = taken[i]; }
+                try { result = await window.__docCrop.process(photo); } catch (e) { result = { file: photo }; }
             }
             if (!result) continue; // user pressed Cancel
             // camera files often all have the same name; give each a clear name
-            const named = new File([result], "Photo_" + (selectedImages.length + 1) + ".jpg", {
-                type: result.type || "image/jpeg"
+            const named = new File([result.file], "Photo_" + (selectedImages.length + 1) + ".jpg", {
+                type: result.file.type || "image/jpeg"
             });
+            if (result.original) photoMeta.set(named, { original: result.original, quad: result.quad });
             selectedImages.push(named);
         }
         cameraInput.value = "";
@@ -1158,6 +1373,129 @@ imageInput.addEventListener("input", handleImageSelection);
 imageInput.addEventListener("click", function () {
     imageInput.value = "";
 });
+
+
+// ==================================================
+// COLOUR CHOICE FOR IMAGE TO PDF (Color or Black & White)
+// ==================================================
+
+function getImageColorMode() {
+    const chosen = document.querySelector('input[name="imageColorMode"]:checked');
+    return chosen ? chosen.value : "color";
+}
+
+// Scanner style black and white: the paper turns white, text turns black, shadows disappear.
+function makeBlackAndWhite(canvas) {
+    const w = canvas.width, h = canvas.height;
+    const ctx = canvas.getContext("2d");
+
+    // 1) brightness of the paper around every pixel, worked out on a small copy
+    const k = Math.min(1, 360 / Math.max(w, h));
+    const sw = Math.max(8, Math.round(w * k)), sh = Math.max(8, Math.round(h * k));
+    const small = document.createElement("canvas");
+    small.width = sw; small.height = sh;
+    const sctx = small.getContext("2d");
+    sctx.drawImage(canvas, 0, 0, sw, sh);
+    const sp = sctx.getImageData(0, 0, sw, sh).data;
+
+    let gray = new Float32Array(sw * sh);
+    for (let i = 0; i < sw * sh; i++) {
+        gray[i] = 0.299 * sp[i * 4] + 0.587 * sp[i * 4 + 1] + 0.114 * sp[i * 4 + 2];
+    }
+
+    function filter(src, useMax, r) {
+        const tmp = new Float32Array(sw * sh), out = new Float32Array(sw * sh);
+        let x, y, d, v, acc, n;
+        for (y = 0; y < sh; y++) {
+            for (x = 0; x < sw; x++) {
+                acc = useMax ? 0 : 0; n = 0;
+                for (d = -r; d <= r; d++) {
+                    const xx = x + d;
+                    if (xx < 0 || xx >= sw) continue;
+                    v = src[y * sw + xx];
+                    if (useMax) { if (v > acc) acc = v; } else { acc += v; n++; }
+                }
+                tmp[y * sw + x] = useMax ? acc : acc / n;
+            }
+        }
+        for (x = 0; x < sw; x++) {
+            for (y = 0; y < sh; y++) {
+                acc = 0; n = 0;
+                for (d = -r; d <= r; d++) {
+                    const yy = y + d;
+                    if (yy < 0 || yy >= sh) continue;
+                    v = tmp[yy * sw + x];
+                    if (useMax) { if (v > acc) acc = v; } else { acc += v; n++; }
+                }
+                out[y * sw + x] = useMax ? acc : acc / n;
+            }
+        }
+        return out;
+    }
+
+    const radius = Math.max(3, Math.round(Math.max(sw, sh) * 0.035));
+    gray = filter(filter(gray, true, radius), false, radius); // strongest paper brightness nearby, smoothed
+
+    const bgSmall = document.createElement("canvas");
+    bgSmall.width = sw; bgSmall.height = sh;
+    const bctx = bgSmall.getContext("2d");
+    const bgData = bctx.createImageData(sw, sh);
+    for (let i = 0; i < sw * sh; i++) {
+        const g = Math.max(0, Math.min(255, gray[i]));
+        bgData.data[i * 4] = g; bgData.data[i * 4 + 1] = g; bgData.data[i * 4 + 2] = g; bgData.data[i * 4 + 3] = 255;
+    }
+    bctx.putImageData(bgData, 0, 0);
+
+    const bgFull = document.createElement("canvas");
+    bgFull.width = w; bgFull.height = h;
+    const fctx = bgFull.getContext("2d");
+    fctx.imageSmoothingEnabled = true;
+    fctx.drawImage(bgSmall, 0, 0, w, h);
+    const bg = fctx.getImageData(0, 0, w, h).data;
+
+    // 2) compare every pixel with the paper brightness around it
+    const image = ctx.getImageData(0, 0, w, h);
+    const px = image.data;
+    for (let i = 0; i < w * h; i++) {
+        const o = i * 4;
+        const g = 0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2];
+        let t = (g / Math.max(60, bg[o]) - 0.55) / 0.38;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const v = 255 * t * t * (3 - 2 * t);
+        px[o] = v; px[o + 1] = v; px[o + 2] = v; px[o + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+}
+
+(function setupColorChoice() {
+    const box = document.createElement("div");
+    box.id = "imageColorChoice";
+    box.style.cssText = "margin:12px 0";
+
+    const title = document.createElement("h3");
+    title.textContent = "PDF colour";
+    box.appendChild(title);
+
+    [["color", "Color"], ["bw", "Black & White"]].forEach(function (item, index) {
+        const label = document.createElement("label");
+        label.style.cssText = "display:block;margin:6px 0";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "imageColorMode";
+        radio.value = item[0];
+        radio.checked = index === 0;
+        label.appendChild(radio);
+        label.appendChild(document.createTextNode(" " + item[1]));
+        box.appendChild(label);
+    });
+
+    const note = document.createElement("div");
+    note.textContent = "Black & White gives clean scanner-style pages. It works best for text documents.";
+    note.style.cssText = "color:#9aabc2;font-size:13px";
+    box.appendChild(note);
+
+    createPDFButton.parentNode.insertBefore(box, createPDFButton);
+})();
 
 createPDFButton.addEventListener("click", async function () {
     if (!selectedImages.length) {
@@ -1205,16 +1543,22 @@ createPDFButton.addEventListener("click", async function () {
                 width = img.width * height / img.height;
             }
 
+            const blackAndWhite = getImageColorMode() === "bw";
+            // black and white pages are kept at about A4 scan size (faster, smaller file)
+            const keep = blackAndWhite ? Math.min(1, 3000 / Math.max(img.width, img.height)) : 1;
+
             const canvas = document.createElement("canvas");
-            canvas.width = img.width;
-            canvas.height = img.height;
+            canvas.width = Math.max(1, Math.round(img.width * keep));
+            canvas.height = Math.max(1, Math.round(img.height * keep));
 
             const imgCtx = canvas.getContext("2d");
             imgCtx.fillStyle = "#ffffff";
             imgCtx.fillRect(0, 0, canvas.width, canvas.height);
-            imgCtx.drawImage(img, 0, 0);
+            imgCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-            const jpeg = canvas.toDataURL("image/jpeg", 0.95);
+            if (blackAndWhite) makeBlackAndWhite(canvas);
+
+            const jpeg = canvas.toDataURL("image/jpeg", blackAndWhite ? 0.9 : 0.95);
 
             pdf.addImage(
                 jpeg,
@@ -1231,8 +1575,7 @@ createPDFButton.addEventListener("click", async function () {
 
         checkCancel(imageTask);
 
-        pdf.save("My_PDF.pdf");
-        alert("PDF Created Successfully!");
+        downloadPDF(pdf.output("arraybuffer"), "My_PDF.pdf");
 
     } catch (error) {
         handleError(error, "Image to PDF");
