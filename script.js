@@ -1088,8 +1088,8 @@ async function adjustSelectedPhoto(index) {
             title.style.cssText = "font-weight:800;font-size:18px;margin:4px 0 2px";
             var hint = document.createElement("div");
             hint.style.cssText = "font-size:13px;color:" + (detected ? "#9aabc2" : "#f2c879") + ";text-align:center;margin-bottom:8px";
-            hint.textContent = options.hint || (detected ? "Page found. Drag the corners if the outline is not exact."
-                                        : "Page edges not found. Drag the 4 corners onto the page.");
+            hint.textContent = options.hint || (detected ? "Page found. Drag a corner, or drag a side to move only that side."
+                                        : "Page edges not found. Drag the corners and sides onto the page.");
 
             var canvas = document.createElement("canvas");
             canvas.style.cssText = "touch-action:none;border-radius:8px;background:#000;max-width:100%";
@@ -1106,7 +1106,7 @@ async function adjustSelectedPhoto(index) {
                 return b;
             }
             var okBtn = makeButton(options.okText || "Crop & Add", true);
-            var resetBtn = makeButton("Reset corners", false);
+            var resetBtn = makeButton("Reset", false);
             var fullBtn = makeButton("Use full photo", false);
             var cancelBtn = makeButton("Cancel", false);
             row.appendChild(okBtn); row.appendChild(resetBtn); row.appendChild(fullBtn); row.appendChild(cancelBtn);
@@ -1114,7 +1114,7 @@ async function adjustSelectedPhoto(index) {
             overlay.appendChild(title); overlay.appendChild(hint); overlay.appendChild(canvas); overlay.appendChild(row);
             document.body.appendChild(overlay);
 
-            var cw = 0, ch = 0, dpr = 1, drag = -1, previousOverflow = document.body.style.overflow;
+            var cw = 0, ch = 0, dpr = 1, drag = -1, edge = -1, edgeStart = null, previousOverflow = document.body.style.overflow;
             document.body.style.overflow = "hidden";
 
             function layout() {
@@ -1152,18 +1152,34 @@ async function adjustSelectedPhoto(index) {
                     ctx.fillStyle = "rgba(87,198,165,0.85)"; ctx.fill();
                     ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff"; ctx.stroke();
                 }
-                if (drag >= 0) drawLoupe();
+                for (var e = 0; e < 4; e++) {
+                    var ea = quad[e], eb = quad[(e + 1) % 4];
+                    var mx = (ea.x + eb.x) / 2 * cw, my = (ea.y + eb.y) / 2 * ch;
+                    ctx.save();
+                    ctx.translate(mx, my);
+                    ctx.rotate(Math.atan2((eb.y - ea.y) * ch, (eb.x - ea.x) * cw));
+                    ctx.beginPath();
+                    if (ctx.roundRect) ctx.roundRect(-19, -8, 38, 16, 8); else ctx.rect(-19, -8, 38, 16);
+                    ctx.fillStyle = e === edge ? "#ffffff" : "rgba(87,198,165,0.9)"; ctx.fill();
+                    ctx.lineWidth = 2.5; ctx.strokeStyle = "#ffffff"; ctx.stroke();
+                    ctx.restore();
+                }
+                if (drag >= 0 || edge >= 0) drawLoupe();
             }
 
             // zoom circle so the finger does not hide the corner that is being moved
             function drawLoupe() {
-                var R = 52, px = quad[drag].x * cw, py = quad[drag].y * ch;
+                var R = 52;
+                var fx, fy;
+                if (drag >= 0) { fx = quad[drag].x; fy = quad[drag].y; }
+                else { fx = (quad[edge].x + quad[(edge + 1) % 4].x) / 2; fy = (quad[edge].y + quad[(edge + 1) % 4].y) / 2; }
+                var px = fx * cw;
                 var lx = px < cw / 2 ? cw - R - 8 : R + 8, ly = ch / 2;
                 var zoom = 3, sw = (R * 2 / zoom) * (srcCanvas.width / cw), sh = (R * 2 / zoom) * (srcCanvas.height / ch);
                 ctx.save();
                 ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2); ctx.clip();
                 ctx.fillStyle = "#000"; ctx.fillRect(lx - R, ly - R, R * 2, R * 2);
-                ctx.drawImage(srcCanvas, quad[drag].x * srcCanvas.width - sw / 2, quad[drag].y * srcCanvas.height - sh / 2, sw, sh, lx - R, ly - R, R * 2, R * 2);
+                ctx.drawImage(srcCanvas, fx * srcCanvas.width - sw / 2, fy * srcCanvas.height - sh / 2, sw, sh, lx - R, ly - R, R * 2, R * 2);
                 ctx.restore();
                 ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2);
                 ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff"; ctx.stroke();
@@ -1177,27 +1193,69 @@ async function adjustSelectedPhoto(index) {
                 return { x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height };
             }
 
+            function segmentDistance(p, a, b) {
+                var px = p.x * cw, py = p.y * ch, ax = a.x * cw, ay = a.y * ch, bx = b.x * cw, by = b.y * ch;
+                var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy || 1;
+                var t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+                var qx = ax + t * dx, qy = ay + t * dy;
+                return Math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+            }
+
             canvas.addEventListener("pointerdown", function (ev) {
                 var p = pointer(ev), best = -1, bestD = 1e9;
                 for (var i = 0; i < 4; i++) {
                     var dx = (quad[i].x - p.x) * cw, dy = (quad[i].y - p.y) * ch, d = Math.sqrt(dx * dx + dy * dy);
                     if (d < bestD) { bestD = d; best = i; }
                 }
-                if (bestD <= 48) {
-                    drag = best; draw();
-                    try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
-                    ev.preventDefault();
+                if (bestD <= 40) {
+                    drag = best; edge = -1; draw();
+                } else {
+                    // no corner close by: take the nearest side, that side moves alone
+                    var bestE = -1, bestED = 1e9;
+                    for (var e = 0; e < 4; e++) {
+                        var de = segmentDistance(p, quad[e], quad[(e + 1) % 4]);
+                        if (de < bestED) { bestED = de; bestE = e; }
+                    }
+                    if (bestED > 44) return;
+                    edge = bestE; drag = -1;
+                    edgeStart = { p: p, a: { x: quad[edge].x, y: quad[edge].y }, b: { x: quad[(edge + 1) % 4].x, y: quad[(edge + 1) % 4].y } };
+                    draw();
                 }
+                try { canvas.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+                ev.preventDefault();
             });
             canvas.addEventListener("pointermove", function (ev) {
-                if (drag < 0) return;
+                if (drag < 0 && edge < 0) return;
                 var p = pointer(ev);
-                quad[drag].x = Math.min(1, Math.max(0, p.x));
-                quad[drag].y = Math.min(1, Math.max(0, p.y));
+                if (drag >= 0) {
+                    quad[drag].x = Math.min(1, Math.max(0, p.x));
+                    quad[drag].y = Math.min(1, Math.max(0, p.y));
+                } else {
+                    // move the side straight in or out (sideways along the page edge is ignored)
+                    var a0 = { x: edgeStart.a.x * cw, y: edgeStart.a.y * ch }, b0 = { x: edgeStart.b.x * cw, y: edgeStart.b.y * ch };
+                    var ex = b0.x - a0.x, ey = b0.y - a0.y, len = Math.sqrt(ex * ex + ey * ey) || 1;
+                    var nx = -ey / len, ny = ex / len;
+                    var t = ((p.x - edgeStart.p.x) * cw) * nx + ((p.y - edgeStart.p.y) * ch) * ny;
+                    [a0, b0].forEach(function (pt) {
+                        var lo, hi;
+                        if (Math.abs(nx) > 1e-6) {
+                            var t1 = (0 - pt.x) / nx, t2 = (cw - pt.x) / nx;
+                            lo = Math.min(t1, t2); hi = Math.max(t1, t2);
+                            if (t < lo) t = lo; if (t > hi) t = hi;
+                        }
+                        if (Math.abs(ny) > 1e-6) {
+                            var u1 = (0 - pt.y) / ny, u2 = (ch - pt.y) / ny;
+                            lo = Math.min(u1, u2); hi = Math.max(u1, u2);
+                            if (t < lo) t = lo; if (t > hi) t = hi;
+                        }
+                    });
+                    quad[edge].x = (a0.x + nx * t) / cw; quad[edge].y = (a0.y + ny * t) / ch;
+                    quad[(edge + 1) % 4].x = (b0.x + nx * t) / cw; quad[(edge + 1) % 4].y = (b0.y + ny * t) / ch;
+                }
                 draw();
                 ev.preventDefault();
             });
-            function endDrag() { drag = -1; draw(); }
+            function endDrag() { drag = -1; edge = -1; edgeStart = null; draw(); }
             canvas.addEventListener("pointerup", endDrag);
             canvas.addEventListener("pointercancel", endDrag);
             window.addEventListener("resize", layout);
@@ -1283,7 +1341,7 @@ async function adjustSelectedPhoto(index) {
         return loadPhoto(original).then(function (srcCanvas) {
             return showCropScreen(srcCanvas, quad, true, {
                 title: "Adjust crop", okText: "Save crop",
-                hint: "Drag the corners onto the page, then tap Save crop."
+                hint: "Drag a corner, or a side to move only that side. Then tap Save crop."
             }).then(function (res) {
                 if (res.action === "cancel") return null;
                 if (res.action === "full") return { file: original, quad: quad };
@@ -1294,7 +1352,211 @@ async function adjustSelectedPhoto(index) {
         }).catch(function () { return null; });
     }
 
-    window.__docCrop = { debugLog: debugLog, detect: detectDocument, warp: warpPage, process: processCameraPhoto, adjust: adjustPhoto, load: loadPhoto };
+
+    // ---------- Live scanner: the page is found on the camera picture and taken by itself ----------
+    function openScanner(addPage) {
+        return new Promise(function (resolve) {
+            var accent = "#57c6a5";
+            var stream = null, timer = null, closed = false, busy = false;
+            var autoOn = true, count = 0;
+            var lastQuad = null, stable = 0, lastShot = null, lastShotAt = 0, lastFound = null;
+            var STEP = 280, NEED_STABLE = 4; // about 1.1 seconds of a steady page
+
+            var overlay = document.createElement("div");
+            overlay.id = "docScanOverlay";
+            overlay.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#000;color:#eef4ff;" +
+                "display:flex;flex-direction:column;align-items:center;font:15px/1.4 system-ui,sans-serif";
+
+            var top = document.createElement("div");
+            top.style.cssText = "width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 12px;box-sizing:border-box";
+            var status = document.createElement("div");
+            status.style.cssText = "font-weight:700;font-size:15px;flex:1;text-align:center";
+            status.textContent = "Starting camera...";
+            function smallButton(text) {
+                var b = document.createElement("button");
+                b.type = "button"; b.textContent = text;
+                b.style.cssText = "margin:0;padding:9px 12px;border-radius:10px;border:1px solid #41617f;background:#203b56;color:#e8f2ff;font-weight:800;font-size:14px;min-width:0";
+                return b;
+            }
+            var closeBtn = smallButton("\u2715");
+            var torchBtn = smallButton("\u26A1 Flash");
+            torchBtn.style.display = "none";
+            top.appendChild(closeBtn); top.appendChild(status); top.appendChild(torchBtn);
+
+            var stage = document.createElement("div");
+            stage.style.cssText = "position:relative;flex:1;width:100%;display:flex;align-items:center;justify-content:center;min-height:0";
+            var wrap = document.createElement("div");
+            wrap.style.cssText = "position:relative;background:#111";
+            var video = document.createElement("video");
+            video.setAttribute("playsinline", ""); video.muted = true; video.autoplay = true;
+            video.style.cssText = "display:block;width:100%;height:100%";
+            var cv = document.createElement("canvas");
+            cv.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none";
+            var flash = document.createElement("div");
+            flash.style.cssText = "position:absolute;left:0;top:0;right:0;bottom:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s";
+            wrap.appendChild(video); wrap.appendChild(cv); wrap.appendChild(flash);
+            stage.appendChild(wrap);
+
+            var bar = document.createElement("div");
+            bar.style.cssText = "width:100%;display:flex;align-items:center;justify-content:space-around;padding:12px 10px 18px;box-sizing:border-box;gap:8px";
+            var autoBtn = smallButton("Auto: ON");
+            var shutter = document.createElement("button");
+            shutter.type = "button"; shutter.setAttribute("aria-label", "Take photo");
+            shutter.style.cssText = "margin:0;width:72px;height:72px;border-radius:50%;border:5px solid #fff;background:" + accent + ";padding:0;flex:none";
+            var doneBtn = smallButton("Done (0)");
+            doneBtn.style.background = accent; doneBtn.style.color = "#062018"; doneBtn.style.borderColor = accent;
+            bar.appendChild(autoBtn); bar.appendChild(shutter); bar.appendChild(doneBtn);
+
+            var phoneLink = document.createElement("button");
+            phoneLink.type = "button"; phoneLink.textContent = "Use phone camera app instead";
+            phoneLink.style.cssText = "margin:0 0 10px;background:none;border:none;color:#9aabc2;text-decoration:underline;font-size:13px";
+
+            overlay.appendChild(top); overlay.appendChild(stage); overlay.appendChild(bar); overlay.appendChild(phoneLink);
+            document.body.appendChild(overlay);
+            var previousOverflow = document.body.style.overflow;
+            document.body.style.overflow = "hidden";
+
+            function finish(result) {
+                if (closed) return;
+                closed = true;
+                clearInterval(timer);
+                window.removeEventListener("resize", fit);
+                try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
+                document.body.style.overflow = previousOverflow;
+                overlay.remove();
+                resolve(result);
+            }
+
+            function fit() {
+                if (!video.videoWidth) return;
+                var availW = stage.clientWidth, availH = stage.clientHeight;
+                var k = Math.min(availW / video.videoWidth, availH / video.videoHeight);
+                wrap.style.width = Math.floor(video.videoWidth * k) + "px";
+                wrap.style.height = Math.floor(video.videoHeight * k) + "px";
+                cv.width = Math.floor(video.videoWidth * k); cv.height = Math.floor(video.videoHeight * k);
+                drawQuad(lastFound);
+            }
+
+            function drawQuad(q) {
+                var c = cv.getContext("2d");
+                c.clearRect(0, 0, cv.width, cv.height);
+                if (!q) return;
+                var progress = Math.min(1, stable / NEED_STABLE);
+                c.beginPath();
+                c.moveTo(q[0].x * cv.width, q[0].y * cv.height);
+                for (var i = 1; i < 4; i++) c.lineTo(q[i].x * cv.width, q[i].y * cv.height);
+                c.closePath();
+                c.fillStyle = "rgba(87,198,165," + (0.15 + 0.2 * progress) + ")"; c.fill();
+                c.lineWidth = 4; c.strokeStyle = progress >= 1 ? "#ffffff" : accent; c.stroke();
+            }
+
+            function grabFrame(maxSide) {
+                var k = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+                var c = document.createElement("canvas");
+                c.width = Math.max(2, Math.round(video.videoWidth * k)); c.height = Math.max(2, Math.round(video.videoHeight * k));
+                c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+                return c;
+            }
+
+            function quadShift(a, b) {
+                var m = 0;
+                for (var i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y));
+                return m;
+            }
+
+            function capture(quad) {
+                if (busy || closed || !video.videoWidth) return;
+                busy = true;
+                flash.style.opacity = "0.85";
+                setTimeout(function () { flash.style.opacity = "0"; }, 120);
+                var full = grabFrame(3000);
+                var useQuad = quad || [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+                full.toBlob(function (origBlob) {
+                    var original = new File([origBlob], "scan.jpg", { type: "image/jpeg" });
+                    var page = warpPage(full, useQuad);
+                    page.toBlob(function (blob) {
+                        var file = new File([blob || origBlob], "Page.jpg", { type: "image/jpeg" });
+                        count++;
+                        doneBtn.textContent = "Done (" + count + ")";
+                        status.textContent = "Page " + count + " added. Show the next page.";
+                        addPage({ file: file, original: original, quad: useQuad });
+                        lastShot = quad; lastShotAt = Date.now(); stable = 0; lastQuad = null;
+                        busy = false;
+                    }, "image/jpeg", 0.92);
+                }, "image/jpeg", 0.92);
+            }
+
+            function tick() {
+                if (closed || busy || !video.videoWidth || video.paused) return;
+                var frame = grabFrame(640), q = null;
+                try { q = detectDocument(frame); } catch (err) { q = null; }
+                lastFound = q;
+                if (!q) {
+                    stable = 0; lastQuad = null;
+                    if (!count) status.textContent = "Point the camera at the page";
+                    drawQuad(null);
+                    return;
+                }
+                if (lastQuad && quadShift(q, lastQuad) < 0.03) stable++; else stable = 1;
+                lastQuad = q;
+                drawQuad(q);
+                // the same page that was just taken must be moved away before the next automatic photo
+                var sameAsLast = lastShot && quadShift(q, lastShot) < 0.12 && Date.now() - lastShotAt < 6000;
+                if (!sameAsLast && lastShot && quadShift(q, lastShot) >= 0.12) lastShot = null;
+                if (autoOn) {
+                    if (sameAsLast) { status.textContent = "Move to the next page"; return; }
+                    status.textContent = stable >= NEED_STABLE ? "Hold still..." : "Page found, hold steady";
+                    if (stable >= NEED_STABLE && Date.now() - lastShotAt > 1500) capture(q);
+                } else {
+                    status.textContent = "Page found. Tap the button.";
+                }
+            }
+
+            autoBtn.addEventListener("click", function () {
+                autoOn = !autoOn;
+                autoBtn.textContent = "Auto: " + (autoOn ? "ON" : "OFF");
+            });
+            shutter.addEventListener("click", function () {
+                var q = null;
+                try { q = detectDocument(grabFrame(640)); } catch (err) { q = null; }
+                capture(q);
+            });
+            doneBtn.addEventListener("click", function () { finish("done"); });
+            closeBtn.addEventListener("click", function () { finish("done"); });
+            phoneLink.addEventListener("click", function () { finish("phone"); });
+            video.addEventListener("loadedmetadata", fit);
+            window.addEventListener("resize", fit);
+
+            navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+            }).then(function (s) {
+                if (closed) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+                stream = s;
+                video.srcObject = s;
+                var playing = video.play();
+                if (playing && playing.catch) playing.catch(function () { /* ignore */ });
+                try {
+                    var track = s.getVideoTracks()[0], caps = track.getCapabilities ? track.getCapabilities() : {};
+                    if (caps && caps.torch) {
+                        torchBtn.style.display = "block";
+                        var on = false;
+                        torchBtn.addEventListener("click", function () {
+                            on = !on;
+                            track.applyConstraints({ advanced: [{ torch: on }] }).then(function () {
+                                torchBtn.style.background = on ? accent : "#203b56";
+                                torchBtn.style.color = on ? "#062018" : "#e8f2ff";
+                            }).catch(function () { on = !on; });
+                        });
+                    }
+                } catch (err) { /* flash button stays hidden */ }
+                status.textContent = "Point the camera at the page";
+                timer = setInterval(tick, STEP);
+            }).catch(function () { finish("unavailable"); });
+        });
+    }
+
+    window.__docCrop = { debugLog: debugLog, detect: detectDocument, warp: warpPage, process: processCameraPhoto, adjust: adjustPhoto, scan: openScanner, load: loadPhoto };
 })();
 
 // Take a photo with the camera: each photo is added to the list.
@@ -1309,7 +1571,7 @@ async function adjustSelectedPhoto(index) {
     const cameraButton = document.createElement("button");
     cameraButton.type = "button";
     cameraButton.id = "cameraButton";
-    cameraButton.textContent = "\uD83D\uDCF7 Take Photo with Camera";
+    cameraButton.textContent = "\uD83D\uDCF7 Scan Pages with Camera";
     cameraButton.style.cssText = "display:block;width:100%;margin:10px 0";
 
     const clearButton = document.createElement("button");
@@ -1322,7 +1584,20 @@ async function adjustSelectedPhoto(index) {
     imageInput.parentNode.insertBefore(cameraInput, cameraButton.nextSibling);
     imageInput.parentNode.insertBefore(clearButton, imagePreview);
 
-    cameraButton.addEventListener("click", function () {
+    function addScannedPage(page) {
+        const named = new File([page.file], "Photo_" + (selectedImages.length + 1) + ".jpg", { type: "image/jpeg" });
+        photoMeta.set(named, { original: page.original, quad: page.quad });
+        selectedImages.push(named);
+        renderSelectedImages();
+    }
+
+    cameraButton.addEventListener("click", async function () {
+        // live scanner: finds the page, and takes the photo by itself when the page is steady
+        if (window.__docCrop && window.__docCrop.scan && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            let outcome = "unavailable";
+            try { outcome = await window.__docCrop.scan(addScannedPage); } catch (e) { outcome = "unavailable"; }
+            if (outcome === "done") return;
+        }
         cameraInput.value = "";
         cameraInput.click();
     });
@@ -1459,8 +1734,10 @@ function makeBlackAndWhite(canvas) {
     for (let i = 0; i < w * h; i++) {
         const o = i * 4;
         const g = 0.299 * px[o] + 0.587 * px[o + 1] + 0.114 * px[o + 2];
-        let t = (g / Math.max(60, bg[o]) - 0.55) / 0.38;
+        // lighter than before: paper becomes clean white, text stays dark but not heavy
+        let t = (g / Math.max(60, bg[o]) - 0.50) / 0.40;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
+        t = Math.pow(t, 0.7);
         const v = 255 * t * t * (3 - 2 * t);
         px[o] = v; px[o + 1] = v; px[o + 2] = v; px[o + 3] = 255;
     }
