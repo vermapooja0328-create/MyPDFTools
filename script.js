@@ -1361,7 +1361,7 @@ async function adjustSelectedPhoto(index) {
             var autoOn = true, count = 0;
             var lastQuad = null, stable = 0, lastShot = null, lastShotAt = 0, lastFound = null;
             var STEP = 280, NEED_STABLE = 3;
-            var audioCtx = null, hist = [];
+            var audioCtx = null, hist = [], pending = [];
             function shutterSound() { // camera click sound made in code
                 try {
                     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -1440,7 +1440,24 @@ async function adjustSelectedPhoto(index) {
                 try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
                 document.body.style.overflow = previousOverflow;
                 overlay.remove();
-                resolve(result);
+                if (result !== "done" || !pending.length) { resolve(result); return; }
+                // all photos are taken: now crop and save them one by one
+                (async function () {
+                    for (var n = 0; n < pending.length; n++) {
+                        var item = pending[n], src = null;
+                        try { src = await loadPhoto(item.original); } catch (e5) { src = null; }
+                        if (!src) { addPage({ file: item.original, original: item.original, quad: item.quad }); continue; }
+                        var res = await showCropScreen(src, item.quad, item.detected, {
+                            title: "Crop page " + (n + 1) + " of " + pending.length,
+                            okText: n + 1 < pending.length ? "Crop & Next" : "Crop & Add"
+                        });
+                        if (res.action === "cancel") continue;
+                        if (res.action === "full") { addPage({ file: item.original, original: item.original, quad: item.quad }); continue; }
+                        var cropped = await pageToFile(src, res.quad, item.original);
+                        addPage({ file: cropped, original: item.original, quad: res.quad });
+                    }
+                    resolve("done");
+                })();
             }
 
             function fit() {
@@ -1495,26 +1512,12 @@ async function adjustSelectedPhoto(index) {
                                 full.toBlob(function (origBlob) {
                     var original = new File([origBlob], "scan.jpg", { type: "image/jpeg" });
                     var startQuad = quad || [{ x: 0.05, y: 0.05 }, { x: 0.95, y: 0.05 }, { x: 0.95, y: 0.95 }, { x: 0.05, y: 0.95 }];
-                    status.textContent = "Photo taken. Adjust the crop.";
-                    // photo is taken by itself; the crop screen opens as before and the page is saved only after the user confirms
-                    showCropScreen(full, startQuad, !!quad).then(function (res) {
-                        if (res.action === "cancel") return null;
-                        if (res.action === "full") return { file: original, original: original, quad: startQuad };
-                        return pageToFile(full, res.quad, original).then(function (cropped) {
-                            return { file: cropped, original: original, quad: res.quad };
-                        });
-                    }).then(function (result) {
-                        if (result && !closed) {
-                            count++;
-                            doneBtn.textContent = "Done (" + count + ")";
-                            addPage(result);
-                            status.textContent = "Page " + count + " saved. Show the next page.";
-                        } else if (!closed) {
-                            status.textContent = "Point the camera at the page";
-                        }
-                        lastShot = quad; lastShotAt = Date.now(); stable = 0; lastQuad = null;
-                        busy = false;
-                    }).catch(function () { busy = false; });
+                    pending.push({ original: original, quad: startQuad, detected: !!quad });
+                    count++;
+                    doneBtn.textContent = "Done (" + count + ")";
+                    status.textContent = "Photo " + count + " taken. Show the next page, or tap Done.";
+                    lastShot = quad; lastShotAt = Date.now(); stable = 0; lastQuad = null; hist = [];
+                    busy = false;
                 }, "image/jpeg", 0.92);
             }
 
