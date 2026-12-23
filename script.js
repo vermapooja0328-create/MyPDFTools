@@ -376,7 +376,7 @@ async function adjustSelectedPhoto(index) {
     const result = await window.__docCrop.adjust(meta.original, meta.quad);
     if (!result || selectedImages[index] !== file) return;
     const updated = new File([result.file], file.name, { type: result.file.type || "image/jpeg" });
-    photoMeta.set(updated, { original: meta.original, quad: result.quad });
+    photoMeta.set(updated, { original: result.original || meta.original, quad: result.quad });
     selectedImages[index] = updated;
     renderSelectedImages();
 }
@@ -871,6 +871,65 @@ async function adjustSelectedPhoto(index) {
         return { quad: quad, fit: fit, score: ratio * (1 - Math.abs(1 - fit)) };
     }
 
+    // Finds the four strongest straight edges that make a page-like shape (Hough lines).
+    function findQuadByEdges(mag, GX, GY, te, w, h, supportFn) {
+        var TH = 60, step = Math.PI / TH, diag = Math.ceil(Math.hypot(w, h)), RB = 2 * diag + 1;
+        var acc = new Float32Array(TH * RB), cosT = [], sinT = [], t, p, x, y;
+        for (t = 0; t < TH; t++) { cosT.push(Math.cos(t * step)); sinT.push(Math.sin(t * step)); }
+        for (y = 1; y < h - 1; y++) {
+            for (x = 1; x < w - 1; x++) {
+                p = y * w + x;
+                if (mag[p] <= te) continue;
+                var ang = Math.atan2(GY[p], GX[p]); if (ang < 0) ang += Math.PI; // direction of the line normal
+                var t0 = Math.round(ang / step), dt;
+                for (dt = -2; dt <= 2; dt++) {
+                    var tt = (t0 + dt + TH) % TH;
+                    var rho = Math.round(x * cosT[tt] + y * sinT[tt]) + diag;
+                    acc[tt * RB + rho] += 1;
+                }
+            }
+        }
+        var lines = [], k, best, bi, j;
+        for (k = 0; k < 14; k++) {
+            best = 0; bi = -1;
+            for (j = 0; j < acc.length; j++) if (acc[j] > best) { best = acc[j]; bi = j; }
+            if (best < Math.min(w, h) * 0.22 || bi < 0) break;
+            var bt = Math.floor(bi / RB), br = bi % RB - diag;
+            lines.push({ t: bt, r: br, v: best });
+            for (var dt2 = -4; dt2 <= 4; dt2++) { // remove close neighbours
+                var t3 = (bt + dt2 + TH) % TH;
+                for (var dr = -9; dr <= 9; dr++) { var rr = br + dr + diag; if (rr >= 0 && rr < RB) acc[t3 * RB + rr] = 0; }
+            }
+        }
+        if (lines.length < 4) return null;
+        function cross(l1, l2) {
+            var a1 = cosT[l1.t], b1 = sinT[l1.t], a2 = cosT[l2.t], b2 = sinT[l2.t], det = a1 * b2 - a2 * b1;
+            if (Math.abs(det) < 0.25) return null;
+            return { x: (l1.r * b2 - l2.r * b1) / det, y: (a1 * l2.r - a2 * l1.r) / det };
+        }
+        function angDiff(a, b) { var d = Math.abs(a - b) % TH; return Math.min(d, TH - d); }
+        var bestQ = null, bestS = 0, i1, i2, i3, i4, n2 = lines.length;
+        for (i1 = 0; i1 < n2; i1++) for (i2 = i1 + 1; i2 < n2; i2++) {
+            if (angDiff(lines[i1].t, lines[i2].t) > 8) continue; // first pair roughly parallel
+            for (i3 = 0; i3 < n2; i3++) for (i4 = i3 + 1; i4 < n2; i4++) {
+                if (i3 === i1 || i3 === i2 || i4 === i1 || i4 === i2) continue;
+                if (angDiff(lines[i3].t, lines[i4].t) > 8) continue;
+                var cd = angDiff(lines[i1].t, lines[i3].t);
+                if (cd < 14 || cd > 46) continue; // the two pairs cross at about 90 degrees (TH/2 = 90deg -> 30 bins)
+                var A = cross(lines[i1], lines[i3]), B = cross(lines[i1], lines[i4]), C = cross(lines[i2], lines[i4]), D = cross(lines[i2], lines[i3]);
+                if (!A || !B || !C || !D) continue;
+                var quad = orderCorners([A, B, C, D]), area = polyArea(quad) / (w * h), ok = true, c1;
+                if (area < 0.16 || area > 0.97) continue;
+                for (c1 = 0; c1 < 4; c1++) if (quad[c1].x < -2 || quad[c1].y < -2 || quad[c1].x > w + 2 || quad[c1].y > h + 2) ok = false;
+                if (!ok) continue;
+                var sup = supportFn(quad);
+                var score = sup * (0.5 + area);
+                if (sup > 0.62 && score > bestS) { bestS = score; bestQ = quad; }
+            }
+        }
+        return bestQ ? { quad: bestQ, score: bestS } : null;
+    }
+
     function detectDocument(canvas) {
         debugLog.length = 0;
         var scale = Math.min(1, DETECT_SIZE / Math.max(canvas.width, canvas.height));
@@ -918,13 +977,13 @@ async function adjustSelectedPhoto(index) {
         q = quadFromMask(mask, w, h); if (q) candidates.push(q);
 
         // C) page outline is a strong edge; everything outside the outline is background
-        var mag = new Float32Array(n), sum = 0, sum2 = 0;
+        var mag = new Float32Array(n), GX = new Float32Array(n), GY = new Float32Array(n), sum = 0, sum2 = 0;
         for (y = 1; y < h - 1; y++) {
             for (x = 1; x < w - 1; x++) {
                 var p = y * w + x;
                 var gx = -gb[p - w - 1] + gb[p - w + 1] - 2 * gb[p - 1] + 2 * gb[p + 1] - gb[p + w - 1] + gb[p + w + 1];
                 var gy = -gb[p - w - 1] - 2 * gb[p - w] - gb[p - w + 1] + gb[p + w - 1] + 2 * gb[p + w] + gb[p + w + 1];
-                mag[p] = Math.sqrt(gx * gx + gy * gy);
+                mag[p] = Math.sqrt(gx * gx + gy * gy); GX[p] = gx; GY[p] = gy;
                 sum += mag[p]; sum2 += mag[p] * mag[p];
             }
         }
@@ -948,6 +1007,38 @@ async function adjustSelectedPhoto(index) {
         for (i = 0; i < n; i++) mask[i] = seen[i] ? 0 : 1;
         mask = erode(mask, w, h, 4); // takes back the dilation of the outline and the blur of the edge
         q = quadFromMask(mask, w, h); if (q) candidates.push(q);
+
+        // D) look for four long straight edges (works on sofa, bed, patterned cloth)
+        var lineQuad = findQuadByEdges(mag, GX, GY, te, w, h, edgeSupport);
+        if (lineQuad) candidates.push({ quad: lineQuad.quad, fit: 1, edgeOnly: true });
+
+        function edgeSupport(quad) { // how much of the outline really is an edge facing the right way
+            var minFrac = 1, tot = 0, c0;
+            for (c0 = 0; c0 < 4; c0++) {
+                var a = quad[c0], b = quad[(c0 + 1) % 4];
+                var dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+                if (len < 4) return 0;
+                var nx = -dy / len, ny = dx / len, hit = 0, cnt = 0, st;
+                for (st = 0; st < len; st += 1.5) {
+                    var px = a.x + dx * st / len, py = a.y + dy * st / len, found = false, off;
+                    cnt++;
+                    for (off = -3; off <= 3 && !found; off++) {
+                        var qx = Math.round(px + nx * off), qy = Math.round(py + ny * off);
+                        if (qx < 1 || qy < 1 || qx >= w - 1 || qy >= h - 1) { found = true; break; } // side runs along the picture border
+                        var qi = qy * w + qx, m2 = mag[qi];
+                        if (m2 > te) {
+                            var cosv = Math.abs(GX[qi] * nx + GY[qi] * ny) / (m2 + 1e-6);
+                            if (cosv > 0.8) found = true;
+                        }
+                    }
+                    if (found) hit++;
+                }
+                var fr = cnt ? hit / cnt : 0;
+                if (fr < minFrac) minFrac = fr;
+                tot += fr;
+            }
+            return 0.5 * minFrac + 0.5 * tot / 4;
+        }
 
         if (!candidates.length) return null;
 
@@ -976,8 +1067,11 @@ async function adjustSelectedPhoto(index) {
             for (cj = 0; cj < candidates.length; cj++) if (cj !== ci) agree += overlap(masks[ci], masks[cj]);
             var others = candidates.length - 1;
             agree = others ? agree / others : 0;
-            if (others ? agree < 0.55 : candidates[ci].fit < 0.9) continue;
-            var sc = (others ? agree : 0.7) * (1 - Math.abs(1 - candidates[ci].fit));
+            var sup = edgeSupport(candidates[ci].quad);
+            candidates[ci].support = sup;
+            var okAgree = others ? agree >= 0.55 : candidates[ci].fit >= 0.9;
+            if (!okAgree && !(candidates[ci].edgeOnly && sup > 0.8)) continue;
+            var sc = (others ? Math.max(agree, candidates[ci].edgeOnly ? 0.6 : 0) : 0.7) * (1 - Math.abs(1 - candidates[ci].fit)) * (0.3 + sup);
             if (sc > bestScore) { bestScore = sc; best = candidates[ci]; }
         }
         if (!best) return null;
@@ -1143,10 +1237,11 @@ async function adjustSelectedPhoto(index) {
                 return b;
             }
             var okBtn = makeButton(options.okText || "Crop & Add", true);
+            var rotateBtn = makeButton("Rotate \u21bb", false);
             var resetBtn = makeButton("Reset", false);
             var fullBtn = makeButton("Use full photo", false);
             var cancelBtn = makeButton(options.cancelText || "Cancel", false);
-            row.appendChild(okBtn); row.appendChild(resetBtn); row.appendChild(fullBtn);
+            row.appendChild(okBtn); row.appendChild(rotateBtn); row.appendChild(resetBtn); row.appendChild(fullBtn);
             var deleteBtn = null;
             if (options.deleteText) {
                 deleteBtn = makeButton(options.deleteText, false);
@@ -1304,7 +1399,9 @@ async function adjustSelectedPhoto(index) {
             canvas.addEventListener("pointercancel", endDrag);
             window.addEventListener("resize", layout);
 
+            var rotated = false;
             function close(result) {
+                result.canvas = srcCanvas; result.rotated = rotated;
                 window.removeEventListener("resize", layout);
                 document.body.style.overflow = previousOverflow;
                 overlay.remove();
@@ -1314,6 +1411,18 @@ async function adjustSelectedPhoto(index) {
             okBtn.addEventListener("click", function () {
                 okBtn.disabled = true; okBtn.textContent = "Working...";
                 setTimeout(function () { close({ action: "crop", quad: quad.map(function (p) { return { x: p.x, y: p.y }; }) }); }, 30);
+            });
+            rotateBtn.addEventListener("click", function () { // turn the photo 90 degrees clockwise
+                var W1 = srcCanvas.width, H1 = srcCanvas.height, rc = document.createElement("canvas");
+                rc.width = H1; rc.height = W1;
+                var rx = rc.getContext("2d"); rx.translate(H1, 0); rx.rotate(Math.PI / 2); rx.drawImage(srcCanvas, 0, 0);
+                function turn(q) {
+                    var m = q.map(function (p) { return { x: 1 - p.y, y: p.x }; });
+                    return [m[3], m[0], m[1], m[2]];
+                }
+                quad = turn(quad); originalQuad = turn(originalQuad);
+                srcCanvas = rc; rotated = true;
+                layout();
             });
             resetBtn.addEventListener("click", function () {
                 quad = originalQuad.map(function (p) { return { x: p.x, y: p.y }; });
@@ -1336,6 +1445,14 @@ async function adjustSelectedPhoto(index) {
         box.appendChild(card);
         document.body.appendChild(box);
         return function () { box.remove(); };
+    }
+
+    // when the user turned the photo, the turned picture becomes the new original
+    function turnedFile(res, file) {
+        if (!res.rotated) return Promise.resolve(file);
+        return new Promise(function (resolve) {
+            res.canvas.toBlob(function (blob) { resolve(blob ? new File([blob], "scan.jpg", { type: "image/jpeg" }) : file); }, "image/jpeg", 0.95);
+        });
     }
 
     function pageToFile(srcCanvas, quad, fallbackFile) {
@@ -1373,9 +1490,11 @@ async function adjustSelectedPhoto(index) {
             var start = [{ x: inset, y: inset }, { x: 1 - inset, y: inset }, { x: 1 - inset, y: 1 - inset }, { x: inset, y: 1 - inset }];
             return showCropScreen(srcCanvas, start, false).then(function (res) {
                 if (res.action === "cancel") return null;
-                if (res.action === "full") return { file: file, original: file, quad: start };
-                return pageToFile(srcCanvas, res.quad, file).then(function (cropped) {
-                    return { file: cropped, original: file, quad: res.quad };
+                return turnedFile(res, file).then(function (f2) {
+                    if (res.action === "full") return { file: f2, original: f2, quad: res.rotated ? [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }] : start };
+                    return pageToFile(res.canvas, res.quad, f2).then(function (cropped) {
+                        return { file: cropped, original: f2, quad: res.quad };
+                    });
                 });
             });
         }).catch(function () { done(); return { file: file }; });
@@ -1389,9 +1508,11 @@ async function adjustSelectedPhoto(index) {
                 hint: "Drag a corner, or a side to move only that side. Then tap Save crop."
             }).then(function (res) {
                 if (res.action === "cancel") return null;
-                if (res.action === "full") return { file: original, quad: quad };
-                return pageToFile(srcCanvas, res.quad, original).then(function (cropped) {
-                    return { file: cropped, quad: res.quad };
+                return turnedFile(res, original).then(function (o2) {
+                    if (res.action === "full") return { file: o2, original: o2, quad: res.rotated ? [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }] : quad };
+                    return pageToFile(res.canvas, res.quad, o2).then(function (cropped) {
+                        return { file: cropped, original: o2, quad: res.quad };
+                    });
                 });
             });
         }).catch(function () { return null; });
@@ -1502,9 +1623,10 @@ async function adjustSelectedPhoto(index) {
                         });
                         if (res.action === "cancel") { resolve("done"); return; } // whole scan is thrown away
                         if (res.action === "delete") continue;
-                        if (res.action === "full") { results.push({ file: item.original, original: item.original, quad: item.quad }); continue; }
-                        var cropped = await pageToFile(src, res.quad, item.original);
-                        results.push({ file: cropped, original: item.original, quad: res.quad });
+                        var orig2 = await turnedFile(res, item.original);
+                        if (res.action === "full") { results.push({ file: orig2, original: orig2, quad: res.rotated ? [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }] : item.quad }); continue; }
+                        var cropped = await pageToFile(res.canvas, res.quad, orig2);
+                        results.push({ file: cropped, original: orig2, quad: res.quad });
                     }
                     results.forEach(function (pg2) { addPage(pg2); });
                     resolve("done");
