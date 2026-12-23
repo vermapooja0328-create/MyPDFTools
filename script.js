@@ -1470,6 +1470,11 @@ async function adjustSelectedPhoto(index) {
                 flash.style.opacity = "0.85";
                 setTimeout(function () { flash.style.opacity = "0"; }, 120);
                 var full = grabFrame(3000);
+                try { // lift dull camera colours a little
+                    var enh = document.createElement("canvas"); enh.width = full.width; enh.height = full.height;
+                    var ec = enh.getContext("2d"); ec.filter = "contrast(1.12) brightness(1.04) saturate(1.12)";
+                    ec.drawImage(full, 0, 0); full = enh;
+                } catch (e0) {}
                 var useQuad = quad || [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
                 full.toBlob(function (origBlob) {
                     var original = new File([origBlob], "scan.jpg", { type: "image/jpeg" });
@@ -1529,7 +1534,7 @@ async function adjustSelectedPhoto(index) {
 
             navigator.mediaDevices.getUserMedia({
                 audio: false,
-                video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+                video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } }
             }).then(function (s) {
                 if (closed) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
                 stream = s;
@@ -1738,7 +1743,8 @@ function makeBlackAndWhite(canvas) {
         let t = (g / Math.max(60, bg[o]) - 0.50) / 0.40;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         t = Math.pow(t, 0.7);
-        const v = 255 * t * t * (3 - 2 * t);
+        let v = 255 * t * t * (3 - 2 * t);
+        v = 255 - (255 - v) * 0.68; // ink stays soft dark grey, never pure black
         px[o] = v; px[o + 1] = v; px[o + 2] = v; px[o + 3] = 255;
     }
     ctx.putImageData(image, 0, 0);
