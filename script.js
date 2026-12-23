@@ -1360,7 +1360,23 @@ async function adjustSelectedPhoto(index) {
             var stream = null, timer = null, closed = false, busy = false;
             var autoOn = true, count = 0;
             var lastQuad = null, stable = 0, lastShot = null, lastShotAt = 0, lastFound = null;
-            var STEP = 280, NEED_STABLE = 4; // about 1.1 seconds of a steady page
+            var STEP = 280, NEED_STABLE = 3;
+            var audioCtx = null;
+            function shutterSound() { // camera click sound made in code
+                try {
+                    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+                    if (audioCtx.state === "suspended") audioCtx.resume();
+                    var t0 = audioCtx.currentTime;
+                    [[0, 1800, 0.05], [0.07, 900, 0.09]].forEach(function (p) {
+                        var len = Math.floor(audioCtx.sampleRate * p[2]), buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate), d = buf.getChannelData(0);
+                        for (var i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+                        var src = audioCtx.createBufferSource(), f = audioCtx.createBiquadFilter(), g = audioCtx.createGain();
+                        src.buffer = buf; f.type = "bandpass"; f.frequency.value = p[1]; g.gain.value = 0.9;
+                        src.connect(f); f.connect(g); g.connect(audioCtx.destination); src.start(t0 + p[0]);
+                    });
+                } catch (e1) { /* no sound */ }
+                try { if (navigator.vibrate) navigator.vibrate(40); } catch (e2) { /* ignore */ }
+            } // about 1.1 seconds of a steady page
 
             var overlay = document.createElement("div");
             overlay.id = "docScanOverlay";
@@ -1467,6 +1483,7 @@ async function adjustSelectedPhoto(index) {
             function capture(quad) {
                 if (busy || closed || !video.videoWidth) return;
                 busy = true;
+                shutterSound();
                 flash.style.opacity = "0.85";
                 setTimeout(function () { flash.style.opacity = "0"; }, 120);
                 var full = grabFrame(3000);
@@ -1475,19 +1492,29 @@ async function adjustSelectedPhoto(index) {
                     var ec = enh.getContext("2d"); ec.filter = "contrast(1.12) brightness(1.04) saturate(1.12)";
                     ec.drawImage(full, 0, 0); full = enh;
                 } catch (e0) {}
-                var useQuad = quad || [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
-                full.toBlob(function (origBlob) {
+                                full.toBlob(function (origBlob) {
                     var original = new File([origBlob], "scan.jpg", { type: "image/jpeg" });
-                    var page = warpPage(full, useQuad);
-                    page.toBlob(function (blob) {
-                        var file = new File([blob || origBlob], "Page.jpg", { type: "image/jpeg" });
-                        count++;
-                        doneBtn.textContent = "Done (" + count + ")";
-                        status.textContent = "Page " + count + " added. Show the next page.";
-                        addPage({ file: file, original: original, quad: useQuad });
+                    var startQuad = quad || [{ x: 0.05, y: 0.05 }, { x: 0.95, y: 0.05 }, { x: 0.95, y: 0.95 }, { x: 0.05, y: 0.95 }];
+                    status.textContent = "Photo taken. Adjust the crop.";
+                    // photo is taken by itself; the crop screen opens as before and the page is saved only after the user confirms
+                    showCropScreen(full, startQuad, !!quad).then(function (res) {
+                        if (res.action === "cancel") return null;
+                        if (res.action === "full") return { file: original, original: original, quad: startQuad };
+                        return pageToFile(full, res.quad, original).then(function (cropped) {
+                            return { file: cropped, original: original, quad: res.quad };
+                        });
+                    }).then(function (result) {
+                        if (result && !closed) {
+                            count++;
+                            doneBtn.textContent = "Done (" + count + ")";
+                            addPage(result);
+                            status.textContent = "Page " + count + " saved. Show the next page.";
+                        } else if (!closed) {
+                            status.textContent = "Point the camera at the page";
+                        }
                         lastShot = quad; lastShotAt = Date.now(); stable = 0; lastQuad = null;
                         busy = false;
-                    }, "image/jpeg", 0.92);
+                    }).catch(function () { busy = false; });
                 }, "image/jpeg", 0.92);
             }
 
