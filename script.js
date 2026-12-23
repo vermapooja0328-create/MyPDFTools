@@ -1361,7 +1361,7 @@ async function adjustSelectedPhoto(index) {
             var autoOn = true, count = 0;
             var lastQuad = null, stable = 0, lastShot = null, lastShotAt = 0, lastFound = null;
             var STEP = 280, NEED_STABLE = 3;
-            var audioCtx = null;
+            var audioCtx = null, hist = [];
             function shutterSound() { // camera click sound made in code
                 try {
                     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -1522,6 +1522,20 @@ async function adjustSelectedPhoto(index) {
                 if (closed || busy || !video.videoWidth || video.paused) return;
                 var frame = grabFrame(640), q = null;
                 try { q = detectDocument(frame); } catch (err) { q = null; }
+                if (q) { // ignore small shapes (pen, hand, table patterns); a page fills a good part of the picture
+                    var ar = 0, i2;
+                    for (i2 = 0; i2 < 4; i2++) { var n2 = (i2 + 1) % 4; ar += q[i2].x * q[n2].y - q[n2].x * q[i2].y; }
+                    if (Math.abs(ar) / 2 < 0.18) q = null;
+                }
+                if (q) { // smooth over the last few pictures so the corners do not jump
+                    hist.push(q); if (hist.length > 3) hist.shift();
+                    if (hist.length > 1 && hist.every(function (h) { return quadShift(h, q) < 0.08; })) {
+                        q = q.map(function (p, i3) {
+                            var sx = 0, sy = 0; hist.forEach(function (h) { sx += h[i3].x; sy += h[i3].y; });
+                            return { x: sx / hist.length, y: sy / hist.length };
+                        });
+                    } else { hist = [q]; }
+                } else { hist = []; }
                 lastFound = q;
                 if (!q) {
                     stable = 0; lastQuad = null;
