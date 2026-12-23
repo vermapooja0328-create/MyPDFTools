@@ -522,9 +522,9 @@ async function adjustSelectedPhoto(index) {
 (function setupDocumentCrop() {
     "use strict";
 
-    var DETECT_SIZE = 420;      // photo is shrunk to this size for finding the page
-    var MAX_SOURCE = 3000;      // longest side kept from the camera photo
-    var MAX_OUTPUT = 2600;      // longest side of the cropped page
+    var DETECT_SIZE = 520;      // photo is shrunk to this size for finding the page
+    var MAX_SOURCE = 4096;      // longest side kept from the camera photo
+    var MAX_OUTPUT = 3400;      // longest side of the cropped page
 
     // ---------- small image helpers ----------
 
@@ -1037,8 +1037,45 @@ async function adjustSelectedPhoto(index) {
                 od[o + 3] = 255;
             }
         }
+        // gentle sharpening so small print stays easy to read
+        var src2 = new Uint8ClampedArray(od), amt = 0.45, row = outW * 4, yy, xx, cc;
+        for (yy = 1; yy < outH - 1; yy++) {
+            for (xx = 1; xx < outW - 1; xx++) {
+                var po = yy * row + xx * 4;
+                for (cc = 0; cc < 3; cc++) {
+                    var vv = src2[po + cc] * (1 + 4 * amt) - amt * (src2[po + cc - 4] + src2[po + cc + 4] + src2[po + cc - row] + src2[po + cc + row]);
+                    od[po + cc] = vv < 0 ? 0 : vv > 255 ? 255 : vv;
+                }
+            }
+        }
         octx.putImageData(odata, 0, 0);
         return out;
+    }
+
+    // A page counts as fully found only when all four corners are inside the picture and the shape looks like a page.
+    function isCompletePage(q) {
+        if (!q || q.length !== 4) return false;
+        var i, m = 0.012;
+        for (i = 0; i < 4; i++) if (q[i].x < m || q[i].x > 1 - m || q[i].y < m || q[i].y > 1 - m) return false;
+        var area = 0, cross = [];
+        for (i = 0; i < 4; i++) {
+            var a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+            area += a.x * b.y - b.x * a.y;
+            cross.push((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x));
+        }
+        if (Math.abs(area) / 2 < 0.2) return false;
+        var sign = cross[0] > 0;
+        for (i = 1; i < 4; i++) if ((cross[i] > 0) !== sign) return false; // must be convex
+        function L(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+        var t = L(q[0], q[1]), bt = L(q[3], q[2]), l = L(q[0], q[3]), r = L(q[1], q[2]);
+        if (Math.min(t, bt) / Math.max(t, bt) < 0.6 || Math.min(l, r) / Math.max(l, r) < 0.6) return false;
+        for (i = 0; i < 4; i++) { // every corner close to a right angle
+            var p0 = q[(i + 3) % 4], p1 = q[i], p2 = q[(i + 1) % 4];
+            var v1x = p0.x - p1.x, v1y = p0.y - p1.y, v2x = p2.x - p1.x, v2y = p2.y - p1.y;
+            var cs = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) + 1e-9);
+            if (Math.abs(cs) > 0.5) return false; // angle outside 60..120 degrees
+        }
+        return true;
     }
 
     // ---------- loading the photo ----------
@@ -1108,8 +1145,15 @@ async function adjustSelectedPhoto(index) {
             var okBtn = makeButton(options.okText || "Crop & Add", true);
             var resetBtn = makeButton("Reset", false);
             var fullBtn = makeButton("Use full photo", false);
-            var cancelBtn = makeButton("Cancel", false);
-            row.appendChild(okBtn); row.appendChild(resetBtn); row.appendChild(fullBtn); row.appendChild(cancelBtn);
+            var cancelBtn = makeButton(options.cancelText || "Cancel", false);
+            row.appendChild(okBtn); row.appendChild(resetBtn); row.appendChild(fullBtn);
+            var deleteBtn = null;
+            if (options.deleteText) {
+                deleteBtn = makeButton(options.deleteText, false);
+                deleteBtn.style.borderColor = "#e57373"; deleteBtn.style.color = "#ffb4b4";
+                row.appendChild(deleteBtn);
+            }
+            row.appendChild(cancelBtn);
 
             overlay.appendChild(title); overlay.appendChild(hint); overlay.appendChild(canvas); overlay.appendChild(row);
             document.body.appendChild(overlay);
@@ -1277,6 +1321,7 @@ async function adjustSelectedPhoto(index) {
             });
             fullBtn.addEventListener("click", function () { close({ action: "full" }); });
             cancelBtn.addEventListener("click", function () { close({ action: "cancel" }); });
+            if (deleteBtn) deleteBtn.addEventListener("click", function () { close({ action: "delete" }); });
 
             layout();
         });
@@ -1302,7 +1347,7 @@ async function adjustSelectedPhoto(index) {
                     page.toBlob(function (blob) {
                         done();
                         resolve(blob ? new File([blob], "Page.jpg", { type: "image/jpeg" }) : fallbackFile);
-                    }, "image/jpeg", 0.92);
+                    }, "image/jpeg", 0.95);
                 } catch (err) { done(); resolve(fallbackFile); }
             }, 40);
         });
@@ -1443,19 +1488,25 @@ async function adjustSelectedPhoto(index) {
                 if (result !== "done" || !pending.length) { resolve(result); return; }
                 // all photos are taken: now crop and save them one by one
                 (async function () {
+                    var results = [];
                     for (var n = 0; n < pending.length; n++) {
                         var item = pending[n], src = null;
                         try { src = await loadPhoto(item.original); } catch (e5) { src = null; }
-                        if (!src) { addPage({ file: item.original, original: item.original, quad: item.quad }); continue; }
+                        if (!src) { results.push({ file: item.original, original: item.original, quad: item.quad }); continue; }
                         var res = await showCropScreen(src, item.quad, item.detected, {
-                            title: "Crop page " + (n + 1) + " of " + pending.length,
-                            okText: n + 1 < pending.length ? "Crop & Next" : "Crop & Add"
+                            title: "Page " + (n + 1) + " of " + pending.length,
+                            okText: "Crop & Save",
+                            deleteText: "Delete page " + (n + 1),
+                            cancelText: "Cancel scan",
+                            hint: "Page " + (n + 1) + " of " + pending.length + ". Drag a corner or a side. Crop & Save keeps it, Delete page removes only this page, Cancel scan removes all."
                         });
-                        if (res.action === "cancel") continue;
-                        if (res.action === "full") { addPage({ file: item.original, original: item.original, quad: item.quad }); continue; }
+                        if (res.action === "cancel") { resolve("done"); return; } // whole scan is thrown away
+                        if (res.action === "delete") continue;
+                        if (res.action === "full") { results.push({ file: item.original, original: item.original, quad: item.quad }); continue; }
                         var cropped = await pageToFile(src, res.quad, item.original);
-                        addPage({ file: cropped, original: item.original, quad: res.quad });
+                        results.push({ file: cropped, original: item.original, quad: res.quad });
                     }
+                    results.forEach(function (pg2) { addPage(pg2); });
                     resolve("done");
                 })();
             }
@@ -1470,7 +1521,7 @@ async function adjustSelectedPhoto(index) {
                 drawQuad(lastFound);
             }
 
-            function drawQuad(q) {
+            function drawQuad(q, incomplete) {
                 var c = cv.getContext("2d");
                 c.clearRect(0, 0, cv.width, cv.height);
                 if (!q) return;
@@ -1480,7 +1531,8 @@ async function adjustSelectedPhoto(index) {
                 for (var i = 1; i < 4; i++) c.lineTo(q[i].x * cv.width, q[i].y * cv.height);
                 c.closePath();
                 c.fillStyle = "rgba(87,198,165," + (0.15 + 0.2 * progress) + ")"; c.fill();
-                c.lineWidth = 4; c.strokeStyle = progress >= 1 ? "#ffffff" : accent; c.stroke();
+                c.lineWidth = 4; c.strokeStyle = incomplete ? "#ff8a65" : (progress >= 1 ? "#ffffff" : accent); c.stroke();
+                if (!incomplete) { c.fillStyle = accent; for (var k4 = 0; k4 < 4; k4++) { c.beginPath(); c.arc(q[k4].x * cv.width, q[k4].y * cv.height, 7, 0, 6.3); c.fill(); } }
             }
 
             function grabFrame(maxSide) {
@@ -1503,13 +1555,19 @@ async function adjustSelectedPhoto(index) {
                 shutterSound();
                 flash.style.opacity = "0.85";
                 setTimeout(function () { flash.style.opacity = "0"; }, 120);
-                var full = grabFrame(3000);
+                var full = grabFrame(4096);
                 try { // lift dull camera colours a little
                     var enh = document.createElement("canvas"); enh.width = full.width; enh.height = full.height;
                     var ec = enh.getContext("2d"); ec.filter = "contrast(1.12) brightness(1.04) saturate(1.12)";
                     ec.drawImage(full, 0, 0); full = enh;
                 } catch (e0) {}
-                                full.toBlob(function (origBlob) {
+                                if (quad) { // find the corners again on the sharp photo itself
+                    try {
+                        var q2 = detectDocument(full);
+                        if (q2 && isCompletePage(q2) && quadShift(q2, quad) < 0.06) quad = q2;
+                    } catch (e6) { /* keep the live result */ }
+                }
+                full.toBlob(function (origBlob) {
                     var original = new File([origBlob], "scan.jpg", { type: "image/jpeg" });
                     var startQuad = quad || [{ x: 0.05, y: 0.05 }, { x: 0.95, y: 0.05 }, { x: 0.95, y: 0.95 }, { x: 0.05, y: 0.95 }];
                     pending.push({ original: original, quad: startQuad, detected: !!quad });
@@ -1518,7 +1576,7 @@ async function adjustSelectedPhoto(index) {
                     status.textContent = "Photo " + count + " taken. Show the next page, or tap Done.";
                     lastShot = quad; lastShotAt = Date.now(); stable = 0; lastQuad = null; hist = [];
                     busy = false;
-                }, "image/jpeg", 0.92);
+                }, "image/jpeg", 0.95);
             }
 
             function tick() {
@@ -1544,6 +1602,12 @@ async function adjustSelectedPhoto(index) {
                     stable = 0; lastQuad = null;
                     if (!count) status.textContent = "Point the camera at the page";
                     drawQuad(null);
+                    return;
+                }
+                if (!isCompletePage(q)) { // wait until the whole page with all four corners is in the picture
+                    stable = 0; lastQuad = null;
+                    drawQuad(q, true);
+                    status.textContent = autoOn ? "Show the full page: all 4 corners must be visible" : "Page not fully visible";
                     return;
                 }
                 if (lastQuad && quadShift(q, lastQuad) < 0.03) stable++; else stable = 1;
